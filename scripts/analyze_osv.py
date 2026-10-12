@@ -17,6 +17,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import os
 import random
 import re
 import sys
@@ -41,6 +42,7 @@ RECENT_DAYS = 730      # 최근 2년
 SEED = 20261008        # 후보 추출 시드. 바꾸면 다른 20건이 뽑힌다
 N_CANDIDATES = 20
 N_DIFF_CHECK = 10      # 비인증 GitHub API 한도(시간당 60회) 안에서
+ENV_PATH = ROOT / ".env"
 
 # GitHub 커밋 URL: github.com/{owner}/{repo}/commit/{sha}
 GH_COMMIT_RE = re.compile(r"https?://github\.com/([^/\s]+)/([^/\s]+)/commit/([0-9a-fA-F]{7,40})")
@@ -531,15 +533,36 @@ def write_candidates(rows):
     print(f"{CANDIDATES_PATH.relative_to(ROOT)} 생성 — {len(rows)}건, 정답 칸은 비어 있음")
 
 
+def github_headers():
+    """GITHUB_TOKEN이 있으면 인증 헤더를 붙인다. 한도가 시간당 60회 → 5,000회로 늘어난다.
+
+    토큰은 환경변수 또는 저장소 루트의 .env(git 제외)에서 읽는다.
+    공개 저장소의 커밋만 읽으므로 권한 없는 읽기 전용 토큰이면 충분하다.
+    토큰 값은 어디에도 출력하지 않는다.
+    """
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token and ENV_PATH.exists():
+        for line in ENV_PATH.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "GITHUB_TOKEN":
+                token = value.strip().strip('"').strip("'")
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def check_diffs(rows):
     """커밋 URL 형태만으로는 부족하다. 실제로 diff를 받을 수 있는지 GitHub API로 확인한다."""
-    print(f"\ndiff 실수신 확인 (후보 앞 {N_DIFF_CHECK}건, 비인증 GitHub API)")
+    headers = github_headers()
+    auth = "인증" if "Authorization" in headers else "비인증"
+    print(f"\ndiff 실수신 확인 (후보 앞 {N_DIFF_CHECK}건, {auth} GitHub API)")
     ok = 0
     for row in rows[:N_DIFF_CHECK]:
         label, url = row["fix_commit_url"].split("; ")[0].split(" ", 1)
         owner, repo, sha = GH_COMMIT_RE.match(url).groups()
         api = f"https://api.github.com/repos/{owner}/{repo}/commits/{sha}"
-        r = requests.get(api, headers={"Accept": "application/vnd.github+json"}, timeout=30)
+        r = requests.get(api, headers=headers, timeout=30)
         moved = " (이동됨)" if r.history else ""
         if r.status_code == 200:
             files = r.json().get("files", [])
