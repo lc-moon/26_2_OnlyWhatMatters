@@ -22,10 +22,15 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── 기록/                /기록 — 하루 작업 기록 + 갱신 문서 점검
 │   └── 실습일지/            /실습일지 — 주간 실습일지 원고·docx 작성
 ├── scripts/
-│   └── analyze_osv.py       OSV PyPI 덤프 사전 검증 (수정 커밋·details 통계, 정답 후보 추출)
+│   ├── analyze_osv.py       OSV PyPI 덤프 사전 검증 (수정 커밋·details 통계, 정답 후보 추출)
+│   ├── review_candidates.py 정답 작성 도우미 — 후보별 details 전문 + diff(문서 제외)를 data/review/에 모음
+│   ├── find_callers.py      정답 작성 도우미 — 수정 커밋 시점 패키지 소스 전체에서 이름이 쓰인 곳 검색
+│   └── show_answers.py      정답 작성 현황 — 채운 정답만 한 화면으로
 ├── eval/                    정답 데이터 — 사람이 채운다. 작성 규칙은 eval/README.md
 │   └── candidates.csv
-├── data/raw/                내려받은 OSV 원본 (git 제외, 스크립트가 다시 받는다)
+├── data/                    git 제외 — 스크립트가 다시 만든다
+│   ├── raw/                 내려받은 OSV 원본
+│   └── review/              정답 작성용 후보별 자료
 └── docs/
     ├── 프로젝트.md
     ├── 현황.md
@@ -36,7 +41,8 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 
 ## 실행
 
-Python 3.12 이상, `requests`.
+Python 3.12 이상, `requests`. GitHub API는 저장소 루트 `.env`(git 제외)에 `GITHUB_TOKEN=...`이 있으면
+인증해서 부른다(한도 시간당 60회 → 5,000회). 토큰은 공개 저장소 읽기 전용이면 충분하다.
 
 ```
 python scripts/analyze_osv.py                OSV PyPI 요약 표 (첫 실행 때 덤프 35MB를 data/raw/에 받는다)
@@ -44,6 +50,9 @@ python scripts/analyze_osv.py --peek 3       원본 JSON 확인
 python scripts/analyze_osv.py --keys         자유 필드 키 분포
 python scripts/analyze_osv.py --candidates   eval/candidates.csv 생성(이미 있으면 건너뜀) + diff 실수신 10건
 python scripts/analyze_osv.py --web-check    WEB 타입 커밋이 실제 수정 커밋인지 대조
+python scripts/review_candidates.py [번호…]   정답 작성용 자료를 data/review/에 생성 (CSV는 읽기만 함)
+python scripts/find_callers.py 저장소 커밋 패키지폴더 이름…   이름이 쓰인 곳을 패키지 전체에서 검색
+python scripts/show_answers.py               채운 정답과 남은 번호
 ```
 
 ## 문서
