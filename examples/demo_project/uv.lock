@@ -1,0 +1,23 @@
+# 시연용 — 실제 uv.lock 구조([[package]]의 name·version·source)를 줄여 흉내 낸 파일
+version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "demo-project"
+version = "0.1.0"
+source = { editable = "." }
+
+[[package]]
+name = "flask"
+version = "3.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "jinja2"
+version = "3.1.4"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "my-internal-lib"
+version = "1.0.0"
+source = { git = "https://github.com/example/my-internal-lib?rev=abc123" }
