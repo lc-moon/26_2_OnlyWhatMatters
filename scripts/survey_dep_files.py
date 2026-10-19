@@ -1,18 +1,25 @@
 """의존성 파일 형식 실측 — 실제 GitHub 파이썬 저장소는 어떤 의존성 파일을 쓰고, 버전을 얼마나 고정하는가.
 
-    python scripts/survey_dep_files.py            표본 수집 + 집계 (GitHub API 약 210회, 토큰 필요)
+    python scripts/survey_dep_files.py                  저장된 결과를 다시 집계 (없으면 수집)
+    python scripts/survey_dep_files.py --refresh        두 묶음 모두 다시 수집 (GitHub API 약 300회, 토큰 필요)
+    python scripts/survey_dep_files.py --refresh-general  일반 묶음만 다시 수집
 
 엔진이 어떤 형식을 우선 지원할지, "버전 미확정"이 얼마나 흔한지 판단하는 근거다.
 표본은 두 묶음으로 나눠 인기 저장소 쏠림을 줄인다.
-- 인기: 스타 1,000개 이상 상위 100개 (주로 유명 라이브러리)
-- 일반: 스타 50~500개, 최근 1년 안에 푸시된 저장소 100개
+- 인기: 스타 1,000개 이상을 스타 순으로 상위 100개 = 사실상 파이썬 저장소 스타 순위 1~100위 (주로 유명 라이브러리)
+- 일반: 스타 50~500개, 최근 1년 안에 푸시된 저장소에서 무작위 100개.
+  스타 구간(50~100 / 101~200 / 201~500)의 저장소 수에 비례해 배분하고, 구간 안에서는 무작위 스타 값 10개를 골라
+  그 스타 값의 저장소 중 무작위로 뽑는다(시드 고정). GitHub 검색은 한 번에 1,000개까지만 돌려주므로 스타 값별로 나눠 찾는다.
+  (10/19 처음 수집 때는 스타 순 상위 100개를 뽑아 전부 약 500스타였다 — 범위를 대표하지 못해 다시 뽑음)
 저장소 최상위 폴더만 본다(하위 폴더의 의존성 파일은 세지 않음 — 한계).
 결과는 data/survey/에 저장한다(git 제외).
 """
 
 import datetime as dt
 import json
+import random
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -35,11 +42,44 @@ def classify(name):
     return name if name in KINDS else None
 
 
-def search(query, headers):
+GENERAL = "일반(스타 50~500 무작위, 최근 1년 푸시)"
+POPULAR = "인기(스타 1000+)"
+SEED = 20261019
+
+
+def search(query, headers, page=1, sort="stars"):
+    """검색 결과 (전체 개수, 이 쪽의 저장소 이름). 검색 API는 분당 30회라 호출 사이에 쉰다."""
+    time.sleep(2.2)
     r = requests.get("https://api.github.com/search/repositories",
-                     params={"q": query, "sort": "stars", "order": "desc", "per_page": 100}, headers=headers, timeout=60)
+                     params={"q": query, "sort": sort, "order": "desc", "per_page": 100, "page": page},
+                     headers=headers, timeout=60)
     r.raise_for_status()
-    return [x["full_name"] for x in r.json()["items"]]
+    body = r.json()
+    return body["total_count"], [x["full_name"] for x in body["items"]]
+
+
+def sample_general(headers, n=100):
+    """스타 구간별 저장소 수에 비례해 배분하고, 구간 안에서는 무작위 스타 값의 저장소를 무작위로 뽑는다."""
+    rng = random.Random(SEED)
+    year_ago = (dt.date.today() - dt.timedelta(days=365)).isoformat()
+    base = f"language:python pushed:>{year_ago}"
+    bands = [(50, 100), (101, 200), (201, 500)]
+    sizes = [search(f"{base} stars:{lo}..{hi}", headers)[0] for lo, hi in bands]
+    quota = [round(n * s / sum(sizes)) for s in sizes]
+    quota[0] += n - sum(quota)
+    picked = []
+    for (lo, hi), q in zip(bands, quota):
+        stars = rng.sample(range(lo, hi + 1), 10)
+        per = [q // 10 + (i < q % 10) for i in range(10)]
+        for star, k in zip(stars, per):
+            total, names = search(f"{base} stars:{star}", headers, sort="updated")
+            pages = max(1, min(10, -(-total // 100)))
+            page = rng.randint(1, pages)
+            if page != 1:
+                names = search(f"{base} stars:{star}", headers, page=page, sort="updated")[1]
+            picked += rng.sample([x for x in names if x not in picked], min(k, len(names)))
+    print(f"일반 묶음: 구간 저장소 수 {sizes} → 배분 {quota}", file=sys.stderr)
+    return picked
 
 
 def pinned_ratio(text):
@@ -59,14 +99,14 @@ def pinned_ratio(text):
     return pinned, total
 
 
-def collect():
+def collect(only_general=False):
     headers = github_headers()
-    year_ago = (dt.date.today() - dt.timedelta(days=365)).isoformat()
-    groups = {
-        "인기(스타 1000+)": search("language:python stars:>1000", headers),
-        "일반(스타 50~500, 최근 1년 푸시)": search(f"language:python stars:50..500 pushed:>{year_ago}", headers),
-    }
+    groups = {GENERAL: sample_general(headers)}
     rows = []
+    if only_general:
+        rows = [r for r in json.loads(OUT.read_text(encoding="utf-8"))["rows"] if r["group"] == POPULAR]
+    else:
+        groups = {POPULAR: search("language:python stars:>1000", headers)[1], **groups}
     for group, repos in groups.items():
         for i, repo in enumerate(repos, 1):
             print(f"\r{group} {i}/{len(repos)}", end="", file=sys.stderr, flush=True)
@@ -111,11 +151,11 @@ def report(rows, collected_at):
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    if OUT.exists() and "--refresh" not in sys.argv:
+    if OUT.exists() and not {"--refresh", "--refresh-general"} & set(sys.argv):
         data = json.loads(OUT.read_text(encoding="utf-8"))
         report(data["rows"], data["collected_at"])
     else:
-        rows = collect()
+        rows = collect(only_general="--refresh-general" in sys.argv and OUT.exists())
         report(rows, json.loads(OUT.read_text(encoding="utf-8"))["collected_at"])
 
 
