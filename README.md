@@ -21,16 +21,25 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 ├── .claude/skills/
 │   ├── 기록/                /기록 — 하루 작업 기록 + 갱신 문서 점검
 │   └── 실습일지/            /실습일지 — 주간 실습일지 원고·docx 작성
+├── onlywhatmatters/         분석 엔진 (python -m onlywhatmatters 폴더)
+│   ├── __main__.py          CLI — 결과 보고
+│   ├── deps.py              ① 의존성 파일 읽기 (requirements.txt · pyproject.toml · uv.lock · poetry.lock · pylock.toml)
+│   ├── osvdb.py             OSV 덤프를 패키지 이름별로 정리, 악성 패키지 분리, aliases 묶기
+│   └── matcher.py           ② 취약 버전 판정 (OSV 스키마의 평가 방식)
+├── tests/                   단위 테스트 (python -m unittest discover tests)
+├── examples/demo_project/   시연용 가상 프로젝트 (설치하지 않고 읽기만 함)
 ├── scripts/
 │   ├── analyze_osv.py       OSV PyPI 덤프 사전 검증 (수정 커밋·details 통계, 정답 후보 추출)
 │   ├── review_candidates.py 정답 작성 도우미 — 후보별 details 전문 + diff(문서 제외)를 data/review/에 모음
 │   ├── find_callers.py      정답 작성 도우미 — 수정 커밋 시점 패키지 소스 전체에서 이름이 쓰인 곳 검색
-│   └── show_answers.py      정답 작성 현황 — 채운 정답만 한 화면으로
+│   ├── show_answers.py      정답 작성 현황 — 채운 정답만 한 화면으로
+│   └── survey_dep_files.py  GitHub 파이썬 저장소 200개의 의존성 파일 형식·버전 고정 실측
 ├── eval/                    정답 데이터 — 사람이 채운다. 작성 규칙은 eval/README.md
 │   └── candidates.csv
 ├── data/                    git 제외 — 스크립트가 다시 만든다
 │   ├── raw/                 내려받은 OSV 원본
-│   └── review/              정답 작성용 후보별 자료
+│   ├── review/              정답 작성용 후보별 자료
+│   └── survey/              의존성 파일 형식 실측 결과
 └── docs/
     ├── 프로젝트.md
     ├── 현황.md
@@ -41,10 +50,12 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 
 ## 실행
 
-Python 3.12 이상, `requests`. GitHub API는 저장소 루트 `.env`(git 제외)에 `GITHUB_TOKEN=...`이 있으면
+Python 3.12 이상, `requests`, `packaging`. GitHub API는 저장소 루트 `.env`(git 제외)에 `GITHUB_TOKEN=...`이 있으면
 인증해서 부른다(한도 시간당 60회 → 5,000회). 토큰은 공개 저장소 읽기 전용이면 충분하다.
 
 ```
+python -m onlywhatmatters 프로젝트폴더          의존성의 취약 버전·악성 패키지 보고 (예: examples/demo_project)
+python -m unittest discover tests            단위 테스트
 python scripts/analyze_osv.py                OSV PyPI 요약 표 (첫 실행 때 덤프 35MB를 data/raw/에 받는다)
 python scripts/analyze_osv.py --peek 3       원본 JSON 확인
 python scripts/analyze_osv.py --keys         자유 필드 키 분포
@@ -53,6 +64,7 @@ python scripts/analyze_osv.py --web-check    WEB 타입 커밋이 실제 수정 
 python scripts/review_candidates.py [번호…]   정답 작성용 자료를 data/review/에 생성 (CSV는 읽기만 함)
 python scripts/find_callers.py 저장소 커밋 패키지폴더 이름…   이름이 쓰인 곳을 패키지 전체에서 검색
 python scripts/show_answers.py               채운 정답과 남은 번호
+python scripts/survey_dep_files.py           의존성 파일 형식 실측 (결과는 data/survey/에 저장, --refresh로 다시 수집)
 ```
 
 ## 문서
