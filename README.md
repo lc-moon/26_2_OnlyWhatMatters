@@ -28,6 +28,7 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   └── matcher.py           ② 취약 버전 판정 (OSV 스키마의 평가 방식)
 ├── tests/                   단위 테스트 (python -m unittest discover tests)
 ├── examples/demo_project/   시연용 가상 프로젝트 (설치하지 않고 읽기만 함)
+├── examples/range_project/  시연용 — 범위로만 적힌 의존성의 판정
 ├── scripts/
 │   ├── analyze_osv.py       OSV PyPI 덤프 사전 검증 (수정 커밋·details 통계, 정답 후보 추출)
 │   ├── review_candidates.py 정답 작성 도우미 — 후보별 details 전문 + diff(문서 제외)를 data/review/에 모음
