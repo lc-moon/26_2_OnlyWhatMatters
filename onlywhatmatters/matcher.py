@@ -6,6 +6,7 @@ OSV 항목은 판정 근거를 두 가지로 준다(https://ossf.github.io/osv-s
 둘 중 하나라도 "영향 있음"이면 취약으로 본다. 어긋날 때 위험을 놓치지 않는 쪽이다.
 """
 
+from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 
@@ -89,3 +90,53 @@ def fixed_versions(entry, name, version, normalize):
                 if f is not None and v is not None and f > v:
                     out.add(f)
     return out
+
+
+def _open_ended(ranges):
+    """수정 버전 없이 끝나는 구간이 있는가. 있으면 앞으로 나올 버전까지 취약할 수 있다."""
+    for rng in ranges:
+        kinds = [next(iter(ev)) for ev in rng.get("events", [])]
+        if kinds.count("introduced") > kinds.count("fixed") + kinds.count("last_affected"):
+            return True
+    return False
+
+
+def in_specifier(entry, name, spec, normalize):
+    """허용 범위(spec)와 OSV 항목의 관계 (D-010). 설치 버전을 모를 때 코드로 알 수 있는 만큼만 답한다.
+
+    - "hit"     : 허용 범위에 취약 버전이 들어 있다
+    - "clear"   : 허용 범위에 취약 버전이 하나도 없다고 확인했다
+    - "unknown" : 확인할 수 없다 (취약 버전 목록이 없음, 해석 못 하는 버전 표기, 수정 없이 열린 구간)
+    사전 배포판(rc 등)도 대조에 넣는다. 오탐이 조금 늘어도 위험을 놓치는 것보다 낫다.
+    """
+    allowed = SpecifierSet(spec)
+    result = "clear"
+    for aff in entry.get("affected", []):
+        pkg = aff.get("package", {})
+        if pkg.get("ecosystem") != "PyPI" or normalize(pkg.get("name", "")) != name:
+            continue
+        ranges = aff.get("ranges", [])
+        listed = [_v(x) for x in aff.get("versions", [])]
+        # 취약 구간의 시작 버전도 취약하므로 목록과 함께 대조한다
+        starts = [_event_version(ev) for rng in ranges if rng.get("type") in ("ECOSYSTEM", "SEMVER")
+                  for ev in rng.get("events", []) if "introduced" in ev]
+        if any(v is not None and allowed.contains(v, prereleases=True) for v in listed + starts):
+            return "hit"
+        # 목록에 없는 버전도 구간으로는 취약할 수 있다. 허용 범위의 시작이 취약 구간 안이면 둘은 겹친다
+        if any(s.operator in (">=", ">", "~=", "==") and in_ranges(s.version.removesuffix(".*"), ranges) for s in allowed):
+            return "hit"
+        if not listed or None in listed or _open_ended(ranges):
+            result = "unknown"
+    return result
+
+
+def safe_floor(entries, name, normalize):
+    """하한을 이 버전으로 올리면 허용 범위에 취약 버전이 없어지는 가장 낮은 수정 버전. 없으면 None.
+
+    수정 버전 자체는 안전해도 그 위 버전에 다른 취약점이 있을 수 있어, 후보마다 `>=후보` 전체를 다시 판정한다.
+    """
+    candidates = set().union(*(fixed_versions(e, name, "0", normalize) for e in entries))
+    for cand in sorted(c for c in candidates if not c.is_prerelease):
+        if all(in_specifier(e, name, f">={cand}", normalize) == "clear" for e in entries):
+            return cand
+    return None

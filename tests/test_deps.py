@@ -31,6 +31,17 @@ class Requirements(unittest.TestCase):
         self.assertEqual(d["pyyaml"].note, "버전 미기재")
         self.assertEqual(len(d), 3)                     # 주석·-e·옵션 줄은 무시
 
+    def test_specifier_kept(self):
+        with project({"requirements.txt": "flask>=2.0\npyyaml\n"}) as root:
+            d = as_dict(root)
+        self.assertEqual(d["flask"].specifier, ">=2.0")
+        self.assertIsNone(d["pyyaml"].specifier)
+
+    def test_conflicting_ranges_drop_specifier(self):
+        # 한쪽 범위만 보고 "해당 없음"이라 하면 다른 파일로 설치된 취약 버전을 놓친다
+        with project({"requirements.txt": "flask>=2.0\n", "requirements-dev.txt": "flask>=3.2\n"}) as root:
+            self.assertIsNone(as_dict(root)["flask"].specifier)
+
     def test_wildcard_is_unpinned(self):
         with project({"requirements.txt": "django==4.2.*\n"}) as root:
             self.assertIsNone(as_dict(root)["django"].version)

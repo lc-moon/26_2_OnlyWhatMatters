@@ -31,6 +31,7 @@ class Dependency:
     source: str          # 어느 파일에서 읽었나 (사용자에게 보여줄 상대 경로)
     accuracy: int        # LOCKED / PINNED / UNPINNED
     note: str = ""       # 미확정 사유 등
+    specifier: str | None = None  # 범위로만 적힌 경우의 허용 범위(`>=2.0`). 범위를 모르면 None
 
 
 def normalize(name):
@@ -88,7 +89,7 @@ def from_specifier(text, rel):
     if len(specs) == 1 and specs[0].operator in ("==", "===") and "*" not in specs[0].version:
         return Dependency(normalize(req.name), specs[0].version, rel, PINNED)
     why = f"범위 지정({req.specifier})" if specs else "버전 미기재"
-    return Dependency(normalize(req.name), None, rel, UNPINNED, why)
+    return Dependency(normalize(req.name), None, rel, UNPINNED, why, str(req.specifier) if specs else None)
 
 
 def parse_pyproject(path, root):
@@ -167,6 +168,10 @@ def collect(root):
         else:
             rows = parse_lock(f, root)
         for d in rows:
-            if d.name not in best or d.accuracy > best[d.name].accuracy:
+            cur = best.get(d.name)
+            if cur is None or d.accuracy > cur.accuracy:
                 best[d.name] = d
+            elif d.accuracy == cur.accuracy == UNPINNED and d.specifier != cur.specifier:
+                # 파일마다 범위가 다르면 어느 쪽으로 설치되는지 모른다. 한쪽만 보고 "해당 없음"이라 하면 위험을 놓칠 수 있다
+                cur.specifier, cur.note = None, "파일마다 범위가 다름"
     return sorted(best.values(), key=lambda d: d.name), [f.relative_to(root).as_posix() for f in files]

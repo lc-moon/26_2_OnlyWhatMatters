@@ -3,7 +3,7 @@
 import unittest
 
 from onlywhatmatters.deps import normalize
-from onlywhatmatters.matcher import affects, fixed_versions, in_ranges, in_versions
+from onlywhatmatters.matcher import affects, fixed_versions, in_ranges, in_specifier, in_versions, safe_floor
 
 
 def eco(*events):
@@ -76,6 +76,58 @@ class Affects(unittest.TestCase):
 
     def test_fixed_versions(self):
         self.assertEqual({str(v) for v in fixed_versions(self.entry, "some-package", "1.0", normalize)}, {"2.0"})
+
+
+def vuln(versions, *events):
+    return {"id": "TEST", "affected": [{"package": {"ecosystem": "PyPI", "name": "pkg"},
+                                        "ranges": eco(*events), "versions": versions}]}
+
+
+class InSpecifier(unittest.TestCase):
+    fixed = vuln(["1.0", "1.5"], {"introduced": "0"}, {"fixed": "2.0"})
+
+    def check(self, entry, spec):
+        return in_specifier(entry, "pkg", spec, normalize)
+
+    def test_hit(self):
+        self.assertEqual(self.check(self.fixed, ">=1.2"), "hit")
+
+    def test_clear(self):
+        self.assertEqual(self.check(self.fixed, ">=2.0"), "clear")
+
+    def test_version_missing_from_list_but_in_range(self):
+        # 목록에 없어도 취약 구간(0 이상 2.0 미만)과 허용 범위(1.5 이상)는 겹친다
+        self.assertEqual(self.check(vuln(["1.0"], {"introduced": "0"}, {"fixed": "2.0"}), ">=1.5"), "hit")
+
+    def test_prerelease_counts(self):
+        # packaging은 기본으로 사전 배포판을 범위에서 빼지만, 위험을 놓치지 않으려고 포함한다
+        self.assertEqual(self.check(vuln(["2.0rc1"], {"introduced": "2.0rc1"}, {"fixed": "2.0"}), ">=1.9"), "hit")
+
+    def test_no_version_list_is_unknown(self):
+        self.assertEqual(self.check(vuln([], {"introduced": "0"}, {"fixed": "2.0"}), ">=3.0"), "unknown")
+
+    def test_open_ended_is_unknown(self):
+        # 수정 없이 열린 구간: 1.0 이상은 전부 취약하므로 ">=2.0"은 겹치고,
+        # 겹치지 않아 보여도 구간이 열려 있으면 "해당 없음"이라 하지 않는다
+        entry = vuln(["1.0"], {"introduced": "1.0"})
+        self.assertEqual(self.check(entry, ">=2.0"), "hit")
+        self.assertEqual(self.check(entry, "<0.5"), "unknown")
+
+    def test_unparsable_listed_version_is_unknown(self):
+        self.assertEqual(self.check(vuln(["not-a-version"], {"introduced": "0"}, {"fixed": "2.0"}), ">=3.0"), "unknown")
+
+
+class SafeFloor(unittest.TestCase):
+    a = vuln(["1.0", "1.5"], {"introduced": "0"}, {"fixed": "2.0"})
+    b = vuln(["2.0", "2.1"], {"introduced": "2.0"}, {"fixed": "2.5"})
+
+    def test_skips_fix_with_vulnerable_versions_above(self):
+        # 2.0은 a의 수정 버전이지만 그 위 2.0~2.1이 b에 걸린다 → 하한은 2.5여야 한다
+        self.assertEqual(str(safe_floor([self.a, self.b], "pkg", normalize)), "2.5")
+
+    def test_none_when_open_ended(self):
+        open_ended = vuln(["3.0"], {"introduced": "3.0"})
+        self.assertIsNone(safe_floor([self.a, open_ended], "pkg", normalize))
 
 
 if __name__ == "__main__":

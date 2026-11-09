@@ -10,14 +10,35 @@ import argparse
 import sys
 from pathlib import Path
 
+from packaging.specifiers import SpecifierSet
+
 from . import deps, matcher, osvdb
 
 
+def judge_range(d, entries):
+    """범위만 적힌 의존성 판정 (D-010). (취약 버전이 범위에 든 취약점 수, 확인 못 한 취약점 수, 올릴 하한)을 돌려준다."""
+    groups = [{matcher.in_specifier(m, d.name, d.specifier, deps.normalize) for m in members}
+              for _, _, members in osvdb.group_ids(entries)]
+    hit = sum("hit" in g for g in groups)
+    unsure = sum("unknown" in g and "hit" not in g for g in groups)
+    floor = matcher.safe_floor(entries, d.name, deps.normalize) if hit or unsure else None
+    return hit, unsure, floor
+
+
+def floor_hint(d, floor):
+    """선언을 고정하라고 하지 않고, 하한을 얼마로 올리면 되는지만 안내한다."""
+    if floor is None:
+        return "안전한 하한을 확인할 수 없음 — 수정 버전 확인 필요"
+    if floor not in SpecifierSet(d.specifier):
+        return f"{floor} 이상이 필요하지만 지금 범위로는 설치할 수 없음 — 상한 조정 필요"
+    return f"하한을 {floor} 이상으로 올리면 알려진 취약 버전이 허용 범위에서 빠짐"
+
+
 def analyze(root):
-    """(의존성 목록, 읽은 파일, 악성, 취약, 버전 미확정, 스냅샷)을 돌려준다."""
+    """(의존성 목록, 읽은 파일, 악성, 취약, 버전 미확정, 스냅샷, 올릴 버전, 범위 판단 불가, 범위 해당 없음)을 돌려준다."""
     dependencies, files = deps.collect(root)
     db = osvdb.load(only={d.name for d in dependencies})
-    malicious, vulnerable, unknown = [], [], []
+    malicious, vulnerable, unknown, ranged, clear = [], [], [], [], []
     upgrade = {}  # 이름 → 올리면 되는 버전 (검증된 경우만)
     for d in dependencies:
         # 악성 패키지: 이름이 같으면 경고한다. 등록된 버전과 일치하면 "확인", 아니면 "같은 이름으로 등록된 적 있음"
@@ -26,8 +47,15 @@ def analyze(root):
             exact = d.version is not None and (not listed or matcher.in_versions(d.version, listed))
             malicious.append((d, rec, exact))
         if d.version is None:
-            if d.name in db.vulns:  # 버전을 모르면 판정하지 않는다. 취약점이 있는 패키지만 알린다
-                unknown.append((d, len(osvdb.group_ids(db.vulns[d.name]))))
+            entries = db.vulns.get(d.name)
+            if entries and d.specifier:  # 설치 버전은 몰라도 허용 범위와 취약 버전 목록은 대조할 수 있다
+                hit, unsure, floor = judge_range(d, entries)
+                if hit or unsure:
+                    ranged.append((d, hit, unsure, floor))
+                else:
+                    clear.append(d)
+            elif entries:  # 버전도 범위도 모르면 판정하지 않는다. 취약점이 있는 패키지만 알린다
+                unknown.append((d, len(osvdb.group_ids(entries))))
             continue
         hits = [e for e in db.vulns.get(d.name, []) if matcher.affects(e, d.name, d.version, deps.normalize)]
         for rep, ids, members in osvdb.group_ids(hits):
@@ -44,15 +72,15 @@ def analyze(root):
             if not any(matcher.affects(e, d.name, str(cand), deps.normalize) for e in db.vulns.get(d.name, [])):
                 upgrade[d.name] = cand
                 break
-    return dependencies, files, malicious, vulnerable, unknown, db.snapshot, upgrade
+    return dependencies, files, malicious, vulnerable, unknown, db.snapshot, upgrade, ranged, clear
 
 
 def report(root):
-    dependencies, files, malicious, vulnerable, unknown, snapshot, upgrade = analyze(root)
+    dependencies, files, malicious, vulnerable, unknown, snapshot, upgrade, ranged, clear = analyze(root)
     print(f"OnlyWhatMatters · {Path(root).resolve().name} · OSV 스냅샷 {snapshot}")
     if not files:
         print("\n의존성 파일이 없습니다. 버전을 알 수 없어 판정하지 않습니다.")
-        print("  → `pip freeze > requirements.txt`로 설치된 패키지와 정확한 버전을 남겨 주세요.")
+        print("  → 설치 환경에서 `pip freeze > requirements-freeze.txt`로 분석용 파일을 따로 만들어 주세요.")
         return
     exact = sum(d.version is not None for d in dependencies)
     print(f"읽은 파일: {', '.join(files)}")
@@ -77,11 +105,25 @@ def report(root):
             summary = (rep.get("summary") or rep.get("details", "")).strip().splitlines()[0][:60]
             print(f"    {rep['id']:<20} {cve:<16} 수정 {str(fix or '-'):<9} {summary}")
 
+    if ranged:
+        print(f"\n[범위 지정 — 판단 불가] {len(ranged)}개 패키지: 허용 범위에 취약 버전이 있거나 확인할 수 없음 (실제 설치 버전은 모름)")
+        for d, hit, unsure, floor in ranged:
+            print(f"  {d.name} {d.specifier}  취약 버전 포함 {hit}건 · 확인 불가 {unsure}건  ({d.source})")
+            print(f"    → {floor_hint(d, floor)}")
+
+    if clear:
+        print(f"\n[범위 지정 — 해당 없음] {len(clear)}개 패키지: 허용 범위에 알려진 취약 버전이 없음")
+        for d in clear:
+            print(f"  {d.name} {d.specifier}  ({d.source})")
+
     if unknown:
         print(f"\n[버전 미확정 — 판단 불가] {len(unknown)}개 패키지에 알려진 취약점이 있지만 설치 버전을 모름")
         for d, n in unknown:
             print(f"  {d.name}  취약점 {n}건 등록  ({d.note}, {d.source})")
-        print("  → lock 파일을 쓰거나 `pip freeze > requirements.txt`로 정확한 버전을 남겨 주세요.")
+
+    if ranged or unknown:
+        print("\n  → 정확히 판정하려면 lock 파일을 두거나 `pip freeze > requirements-freeze.txt`로 분석용 파일을 따로 만들어 주세요.")
+        print("    (기존 requirements.txt를 덮어쓰면 일부러 적어 둔 범위가 지워집니다)")
 
 
 def main():
