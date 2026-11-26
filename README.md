@@ -25,7 +25,8 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── __main__.py          CLI — 결과 보고
 │   ├── deps.py              ① 의존성 파일 읽기 (requirements.txt · pyproject.toml · uv.lock · poetry.lock · pylock.toml)
 │   ├── osvdb.py             OSV 덤프를 패키지 이름별로 정리, 악성 패키지 분리, aliases 묶기
-│   └── matcher.py           ② 취약 버전 판정 (OSV 스키마의 평가 방식)
+│   ├── matcher.py           ② 취약 버전 판정 (OSV 스키마의 평가 방식)
+│   └── entrypoints.py       ③ 준비 — 고친 함수에서 공개 진입점 후보를 ast로 추적 (라이브러리 공개 소스만)
 ├── tests/                   단위 테스트 (python -m unittest discover tests)
 ├── examples/demo_project/   시연용 가상 프로젝트 (설치하지 않고 읽기만 함)
 ├── examples/range_project/  시연용 — 범위로만 적힌 의존성의 판정
@@ -34,17 +35,21 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── review_candidates.py 정답 작성 도우미 — 후보별 details 전문 + diff(문서 제외)를 data/review/에 모음
 │   ├── find_callers.py      정답 작성 도우미 — 수정 커밋 시점 패키지 소스 전체에서 이름이 쓰인 곳 검색
 │   ├── show_answers.py      정답 작성 현황 — 채운 정답만 한 화면으로
+│   ├── measure_entrypoints.py 진입점 코드 추적의 재현율을 정답 20건으로 측정 (LLM 없음)
 │   └── survey_dep_files.py  GitHub 파이썬 저장소 200개의 의존성 파일 형식·버전 고정 실측
 ├── eval/                    정답 데이터 — 사람이 채운다. 작성 규칙은 eval/README.md
 │   └── candidates.csv
 ├── data/                    git 제외 — 스크립트가 다시 만든다
 │   ├── raw/                 내려받은 OSV 원본
 │   ├── review/              정답 작성용 후보별 자료
+│   ├── src/                 수정 커밋 전·후 라이브러리 공개 소스 캐시(.py·.pyi만)
+│   ├── entrypoints/         진입점 추적 측정 결과(result.json)와 정답 보강 검토 목록(review.md)
 │   └── survey/              의존성 파일 형식 실측 결과
 └── docs/
     ├── 프로젝트.md
     ├── 현황.md
     ├── decisions.md
+    ├── 진입점추적_규칙검토.md  진입점 코드 추적 규칙별 근거·측정·전체 CVE 확장 시 위험
     ├── 기록/                날짜별 작업 기록
     └── 실습일지/            주간 실습일지 원고(.md)와 양식
 ```
@@ -65,6 +70,7 @@ python scripts/analyze_osv.py --web-check    WEB 타입 커밋이 실제 수정 
 python scripts/review_candidates.py [번호…]   정답 작성용 자료를 data/review/에 생성 (CSV는 읽기만 함)
 python scripts/find_callers.py 저장소 커밋 패키지폴더 이름…   이름이 쓰인 곳을 패키지 전체에서 검색
 python scripts/show_answers.py               채운 정답과 남은 번호
+python scripts/measure_entrypoints.py [번호…] 진입점 코드 추적 재현율 측정 (결과는 data/entrypoints/)
 python scripts/survey_dep_files.py           의존성 파일 형식 실측 (결과는 data/survey/에 저장, --refresh로 다시 수집, --refresh-general은 일반 묶음만)
 ```
 
