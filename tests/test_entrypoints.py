@@ -1,0 +1,557 @@
+"""진입점 추적 테스트 — 작은 가짜 패키지로 연결 종류별 동작을 확인한다. 실행: python -m unittest discover tests"""
+
+import unittest
+
+from onlywhatmatters.entrypoints import (Index, aliases, changed_lines, entry_points, module_names, public_names,
+                                         select_files, trace)
+
+CORE = '''\
+from . import util
+
+BLOCKLIST = {"os.system"}
+
+
+def _fix(x):
+    return x
+
+
+def public_api(x):
+    return _fix(x)
+
+
+def _orphan():
+    return 1
+
+
+class Base:
+    def run(self, x):
+        return self.step(x)
+
+    def step(self, x):
+        return x
+
+
+class Wrapper(Base):
+    def step(self, x):
+        return util.helper(x)
+
+
+def uses_blocklist(name):
+    return name in BLOCKLIST
+
+
+def unknown_type(obj):
+    return obj.parse_thing()
+'''
+
+UTIL = '''\
+def helper(x):
+    from .core import _fix
+    return _fix(x)
+
+
+class Parser:
+    def parse_thing(self):
+        return 1
+'''
+
+PLUGINS = '''\
+REGISTRY = {"thing": "pkg.util.helper"}
+__all__ = ["Plugin"]
+
+
+class Plugin:
+    pass
+'''
+
+LAZY = '''\
+_TABLE = {"helper2": (".impl", "helper"), "Parser": ("pkg.util", None), "api": "pkg.core:public_api"}
+
+
+def __getattr__(name):
+    return _TABLE[name]
+'''
+
+BRANCH = '''\
+import importlib
+
+
+def __getattr__(name):
+    if name == "things":
+        return importlib.import_module("._hidden", __name__)
+    if name in ("Thing",):
+        mod = importlib.import_module("._hidden.things", __name__)
+        return getattr(mod, name)
+    raise AttributeError(name)
+'''
+
+EXTRA = """\
+from .util import Parser
+
+
+def takes(p: Parser) -> None:
+    return None
+
+
+def typed(p: Parser):
+    return p.parse_thing()
+
+
+def check(x):
+    return isinstance(x, Parser)
+
+
+def keeps_class():
+    return [Parser]
+
+
+def make_parser() -> Parser:
+    return Parser()
+
+
+class Conn:
+    def __init__(self, url):
+        self.url = url
+
+
+def open_conn(url):
+    return Conn(url)
+
+
+class Real:
+    def __float__(self):
+        return 1.0
+
+    def pretty(self):
+        return str(float(self))
+
+
+class Dispatch:
+    def _handle_x(self):
+        return 1
+
+    def dispatch(self, name):
+        return getattr(self, "_handle_" + name)()
+
+
+class Hooks:
+    def __init__(self):
+        self._handlers = []
+
+    def register(self, f):
+        self._handlers.append(f)
+
+    def run(self):
+        for h in self._handlers:
+            h()
+
+
+class Evals:
+    def run_eval(self):
+        return 1
+
+
+
+class Client:
+    @property
+    def evals(self):
+        return Evals()
+"""
+
+WEB = """\
+from .util import helper
+
+
+class Router:
+    def get(self, path):
+        def deco(f):
+            return f
+        return deco
+
+
+def deprecated(f):
+    return f
+
+
+router = Router()
+
+
+@router.get("/items")
+def list_items():
+    return helper(1)
+
+
+@deprecated
+def old_api():
+    return helper(2)
+
+
+class Middleware:
+    def __init__(self, cls):
+        self.cls = cls
+
+
+class TokenMiddleware:
+    def __call__(self, scope):
+        return helper(3)
+
+
+def build_stack():
+    return [Middleware(TokenMiddleware)]
+"""
+
+APP = """\
+from .web import router as web_router
+
+
+class App:
+    def include_router(self, r):
+        return r
+
+
+app = App()
+app.include_router(web_router)
+
+
+def mount_metrics():
+    return app.include_router
+
+
+def serve(server):
+    return server.run(app)
+
+
+def serve_by_path(server):
+    return server.run("pkg.app:app")
+"""
+
+TYPES = """\
+from typing import TYPE_CHECKING, overload
+
+from .util import Parser
+from . import plug_a, plug_b
+
+
+class Base:
+    parser = Parser()
+
+    def __init__(self, parser: Parser | None = None):
+        self.parser = parser or self.parser
+
+    def go(self):
+        return self.parser.parse_thing()
+
+
+class Saver(Base["x"]):
+    def put(self):
+        return self.parser.parse_thing()
+
+
+class Handler:
+    def __init__(self, request: Parser):
+        self.request = request
+
+    def run(self):
+        return self.request.parse_thing()
+
+
+PLUGINS = [plug_a, plug_b]
+OldParser = Parser
+
+
+def use_old():
+    p = OldParser()
+    return p.parse_thing()
+
+
+def build():
+    p = Parser()
+    return p
+
+
+if TYPE_CHECKING:
+    @overload
+    def make_decorator(maker: type = ...) -> object: ...
+
+
+def make_decorator(maker=Parser):
+    Made = maker
+
+    def wrapper(f):
+        with Made() as obj:
+            obj.callback = f
+        return obj
+    return wrapper
+
+
+def main():
+    for m in PLUGINS:
+        m.init()
+"""
+
+FILES = {
+    "pyproject.toml": "",
+    "src/pkg/__init__.py": "from .core import Wrapper, public_api\nfrom .plugins import *\n",
+    "src/pkg/core.py": CORE,
+    "src/pkg/util.py": UTIL,
+    "src/pkg/plugins.py": PLUGINS,
+    "src/pkg/extra.py": EXTRA,
+    "src/pkg/web.py": WEB,
+    "src/pkg/default_settings.py": 'MIDDLEWARES_BASE = {"pkg.extra.Hooks": 100}\n',
+    "src/pkg/types_demo.py": TYPES,
+    "src/pkg/plug_a.py": "def init():\n    return 1\n",
+    "src/pkg/plug_b.py": "from .util import helper\n\n\ndef init():\n    return helper(1)\n",
+    "src/pkg/app.py": APP,
+    "src/pkg/lazy/__init__.py": LAZY,
+    "src/pkg/lazy/impl.py": "def helper(x):\n    return x\n",
+    "src/pkg/branch/__init__.py": BRANCH,
+    "src/pkg/branch/_hidden/__init__.py": "from .things import Thing\n",
+    "src/pkg/branch/_hidden/things.py": "class Thing:\n    pass\n",
+    "tests/test_core.py": "from pkg.core import _fix\n\n\ndef test_it():\n    _fix(1)\n",
+}
+
+
+class Layout(unittest.TestCase):
+    def test_src_layout_and_skip_tests(self):
+        py = [p for p in FILES if p.endswith(".py")]
+        names = module_names(py, list(FILES))
+        self.assertEqual(names["src/pkg/core.py"], "pkg.core")
+        self.assertEqual(names["src/pkg/__init__.py"], "pkg")
+
+    def test_monorepo_dist_root(self):
+        # langgraph처럼 배포 폴더(libs/checkpoint) 아래에 이름공간 패키지가 있는 경우
+        files = ["libs/checkpoint/pyproject.toml", "libs/checkpoint/langgraph/checkpoint/serde/jsonplus.py"]
+        self.assertEqual(module_names(files[1:], files)[files[1]], "langgraph.checkpoint.serde.jsonplus")
+
+    def test_setup_module_inside_package_is_not_dist_root(self):
+        files = ["src/app/pyproject.toml", "src/app/app/__init__.py", "src/app/app/setup.py", "src/app/app/web/server.py"]
+        self.assertEqual(module_names(files[1:], files)["src/app/app/web/server.py"], "app.web.server")
+
+
+class Resolve(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.idx = Index(FILES)
+
+    def test_reexport(self):
+        self.assertEqual(self.idx.resolve("pkg.Wrapper"), "pkg.core.Wrapper")
+
+    def test_inherited_method(self):
+        self.assertEqual(self.idx.resolve("pkg.Wrapper.run"), "pkg.core.Base.run")
+
+    def test_star_import_respects_all(self):
+        self.assertEqual(self.idx.resolve("pkg.Plugin"), "pkg.plugins.Plugin")
+
+    def test_lazy_import_table(self):
+        self.assertEqual(self.idx.resolve("pkg.lazy.helper2"), "pkg.lazy.impl.helper")   # 상대 경로 + 다른 속성 이름
+        self.assertEqual(self.idx.resolve("pkg.lazy.Parser"), "pkg.util.Parser")          # None → 키 이름
+        self.assertEqual(self.idx.resolve("pkg.lazy.api"), "pkg.core.public_api")        # "모듈:속성" 문자열
+
+    def test_lazy_getattr_branches(self):
+        self.assertEqual(self.idx.resolve("pkg.branch.Thing"), "pkg.branch._hidden.things.Thing")         # getattr(mod, name)
+        self.assertEqual(self.idx.resolve("pkg.branch.things.Thing"), "pkg.branch._hidden.things.Thing")  # 모듈 자체
+
+    def test_alias_through_private_module(self):
+        self.assertIn("pkg.branch.things.Thing", aliases(self.idx)["pkg.branch._hidden.things.Thing"])
+
+    def test_aliases(self):
+        self.assertIn("pkg.Wrapper", aliases(self.idx)["pkg.core.Wrapper"])
+
+    def test_tests_folder_not_indexed(self):
+        users = {e.user for e in self.idx.uses["pkg.core._fix"]}
+        self.assertFalse(any("test" in u for u in users))
+
+    def test_defs_at(self):
+        # 6번째 줄 = _fix 본문, 27번째 줄 = Wrapper.step 본문
+        self.assertEqual(self.idx.defs_at("src/pkg/core.py", [6]), {"pkg.core._fix"})
+        self.assertEqual(self.idx.defs_at("src/pkg/core.py", [27]), {"pkg.core.Wrapper.step"})
+
+
+class Trace(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.idx = Index(FILES)
+
+    def test_call_chain_local_import_and_override(self):
+        r = trace(self.idx, ["pkg.core._fix"]).strong
+        self.assertIn("pkg.core.public_api", r)          # 같은 모듈 호출
+        self.assertIn("pkg.util.helper", r)              # 함수 안 지역 import
+        self.assertIn("pkg.core.Wrapper.step", r)        # util.helper 모듈 속성 호출
+        self.assertIn("pkg.core.Wrapper", r)             # 메서드 → 클래스
+        self.assertIn("pkg.core.Base.run", r)            # self.step()이 하위 클래스의 step일 수 있음
+
+    def test_string_link_is_weak(self):
+        t = trace(self.idx, ["pkg.util.helper"])
+        self.assertNotIn("pkg.plugins.REGISTRY", t.strong)
+        self.assertIn("pkg.plugins.REGISTRY", t.reached)
+
+    def test_guess_is_weak(self):
+        t = trace(self.idx, ["pkg.util.Parser.parse_thing"])
+        self.assertNotIn("pkg.core.unknown_type", t.strong)
+        self.assertIn("pkg.core.unknown_type", t.reached)
+
+    def test_module_variable_seed(self):
+        self.assertIn("pkg.core.uses_blocklist", trace(self.idx, ["pkg.core.BLOCKLIST"]).strong)
+
+    def test_dead_end(self):
+        self.assertEqual(trace(self.idx, ["pkg.core._orphan"]).dead_ends, ["pkg.core._orphan"])
+
+    def test_public_names(self):
+        names = public_names(self.idx, trace(self.idx, ["pkg.core._fix"]).reached)
+        self.assertIn("pkg.core.public_api", names)
+        self.assertIn("pkg.core.Wrapper", names)
+        self.assertNotIn("pkg.core._fix", names)
+
+
+class EvidenceRules(unittest.TestCase):
+    """연결 근거 규칙 — 실행될 수 없는 언급은 잇지 않고, 확실한 호출은 강하게, 추정은 약하게."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.idx = Index(FILES)
+        cls.parse = trace(cls.idx, ["pkg.util.Parser.parse_thing"])
+
+    def test_annotation_and_isinstance_are_not_links(self):
+        self.assertNotIn("pkg.extra.takes", self.parse.reached)   # 타입 표시에만 나옴
+        self.assertNotIn("pkg.extra.check", self.parse.reached)   # isinstance의 클래스
+
+    def test_typed_parameter_is_strong(self):
+        self.assertIn("pkg.extra.typed", self.parse.strong)       # p: Parser → p.parse_thing() 확정
+
+    def test_class_value_is_weak(self):
+        # 클래스를 값으로 보관하면 나중에 객체를 만들 수 있다(pyasn1 SINGLE_ITEM_DECODER) → 끊지 않고 약한 연결
+        self.assertIn("pkg.extra.keeps_class", self.parse.reached)
+        self.assertNotIn("pkg.extra.keeps_class", self.parse.strong)
+
+    def test_factory_is_strong(self):
+        self.assertIn("pkg.extra.make_parser", self.parse.strong)  # Parser 객체를 돌려줌
+
+    def test_constructor_seed_reaches_instantiation(self):
+        self.assertIn("pkg.extra.open_conn", trace(self.idx, ["pkg.extra.Conn.__init__"]).strong)
+
+    def test_special_method(self):
+        self.assertIn("pkg.extra.Real.pretty", trace(self.idx, ["pkg.extra.Real.__float__"]).strong)  # float(self)
+
+    def test_dynamic_call_is_weak(self):
+        t = trace(self.idx, ["pkg.extra.Dispatch._handle_x"])
+        self.assertIn("pkg.extra.Dispatch.dispatch", t.reached)
+        self.assertNotIn("pkg.extra.Dispatch.dispatch", t.strong)
+        self.assertEqual(t.dead_ends, [])                          # 막힌 곳이 아니라 동적 호출로 이어짐
+
+    def test_attribute_data_flow_is_weak(self):
+        t = trace(self.idx, ["pkg.extra.Hooks.run"])
+        self.assertIn("pkg.extra.Hooks.register", t.reached)      # self._handlers에 넣는 쪽
+        self.assertNotIn("pkg.extra.Hooks.register", t.strong)
+
+    def test_property_return_type_resolves(self):
+        self.assertEqual(self.idx.resolve("pkg.extra.Client.evals.run_eval"), "pkg.extra.Evals.run_eval")
+
+    def test_entry_points_split(self):
+        ep = entry_points(self.idx, self.parse)
+        self.assertIn("pkg.extra.make_parser", ep["즉시 조치"]["factories"])
+        self.assertIn("pkg.util.Parser", ep["즉시 조치"]["classes"])
+        self.assertIn("parse_thing", ep["즉시 조치"]["method_names"])
+        self.assertIn("pkg.core.unknown_type", ep["판단 불가"]["functions"])
+
+
+class TypeInference(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.idx = Index(FILES)
+
+    def test_or_default_and_class_attribute(self):
+        self.assertIn("pkg.types_demo.Base.go", trace(self.idx, ["pkg.util.Parser.parse_thing"]).strong)
+
+    def test_generic_base_class(self):
+        self.assertIn("pkg.types_demo.Saver.put", trace(self.idx, ["pkg.util.Parser.parse_thing"]).strong)
+
+    def test_typed_param_stored_on_self(self):
+        self.assertIn("pkg.types_demo.Handler.run", trace(self.idx, ["pkg.util.Parser.parse_thing"]).strong)
+
+    def test_class_alias_is_same_class(self):
+        t = trace(self.idx, ["pkg.util.Parser.parse_thing"])
+        self.assertIn("pkg.types_demo.OldParser", t.strong)          # OldParser = Parser
+        self.assertIn("pkg.types_demo.use_old", t.strong)            # 별칭으로 만든 객체의 메서드 호출
+        self.assertEqual(self.idx.resolve("pkg.types_demo.OldParser.parse_thing"), "pkg.util.Parser.parse_thing")
+
+    def test_local_variable_return_is_factory(self):
+        t = trace(self.idx, ["pkg.util.Parser.parse_thing"])
+        self.assertIn("pkg.types_demo.build", t.strong)              # p = Parser(); return p
+        self.assertIn("pkg.types_demo.make_decorator", t.strong)     # 기본값 클래스 → with Made() as obj → return obj
+
+    def test_loop_over_module_list(self):
+        self.assertIn("pkg.types_demo.main", trace(self.idx, ["pkg.plug_b.init"]).strong)
+
+
+class Registration(unittest.TestCase):
+    """등록으로만 이어지는 경로 — 데코레이터로 등록한 웹 처리 함수, 앱에 라우터 붙이기."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.idx = Index(FILES)
+        cls.t = trace(cls.idx, ["pkg.util.helper"])
+
+    def test_route_decorator_and_include_router(self):
+        self.assertIn("pkg.web.list_items", self.t.strong)
+        self.assertIn("pkg.web.router", self.t.strong)   # @router.get → router가 list_items를 쓴다
+        self.assertIn("pkg.app.app", self.t.strong)      # app.include_router(web_router) → app이 router를 쓴다
+
+    def test_class_passed_as_argument_is_registration(self):
+        t = trace(self.idx, ["pkg.web.TokenMiddleware.__call__"])
+        self.assertIn("pkg.web.build_stack", t.strong)   # Middleware(TokenMiddleware) → 프레임워크가 객체를 만들어 부른다
+
+    def test_object_variable_read_is_weak_but_passing_is_strong(self):
+        self.assertNotIn("pkg.app.mount_metrics", self.t.strong)   # app을 꺼내 쓰기만 함
+        self.assertIn("pkg.app.mount_metrics", self.t.reached)
+        self.assertIn("pkg.app.serve", self.t.strong)              # app을 다른 호출에 넘김
+        self.assertIn("pkg.app.serve_by_path", self.t.strong)      # "모듈:이름" 문자열로 넘김
+
+    def test_plain_decorator_is_not_a_caller(self):
+        users = {e.user for e in self.idx.uses["pkg.web.old_api"]}
+        self.assertNotIn("pkg.web.deprecated", users)
+
+
+class DefaultSettings(unittest.TestCase):
+    def test_default_settings_table_marks_default_enabled(self):
+        from onlywhatmatters.entrypoints import default_enabled
+        idx = Index(FILES)
+        t = trace(idx, ["pkg.extra.Hooks.run"])
+        self.assertIn(("pkg.default_settings.MIDDLEWARES_BASE", "pkg.extra.Hooks"), default_enabled(idx, t))
+        far = trace(idx, ["pkg.util.helper"])                       # Hooks와 무관한 곳에서 시작하면 걸리지 않는다
+        self.assertEqual(default_enabled(idx, far), [])
+
+
+class Coincidence(unittest.TestCase):
+    def test_unique_guess_is_not_coincidental(self):
+        from onlywhatmatters.entrypoints import is_coincidental
+        idx = Index(FILES)
+        t = trace(idx, ["pkg.util.Parser.parse_thing"])
+        self.assertFalse(is_coincidental(t, "pkg.core.unknown_type"))   # parse_thing은 패키지에 하나뿐 → 우연 아님
+
+
+class Inputs(unittest.TestCase):
+    def test_changed_lines_old_and_new(self):
+        patch = "@@ -10,3 +10,3 @@ def f():\n     a = 1\n-    b = 2\n+    b = 3\n     c = 4\n@@ -20,1 +20,2 @@\n x\n+y\n"
+        old, new = changed_lines(patch)
+        self.assertEqual(new, {11, 21})
+        self.assertIn(11, old)          # 바뀐 줄의 고치기 전 번호
+        self.assertIn(20, old)          # 추가만 된 줄은 고치기 전 파일의 바로 앞 줄
+
+    def test_select_files_follows_package_and_deps(self):
+        files = {
+            "pyproject.toml": '[project]\nname = "apache-airflow"\ndependencies = ["apache-airflow-core>=3"]\n',
+            "core/pyproject.toml": '[project]\nname = "apache-airflow-core"\ndependencies = ["apache-airflow-task-sdk"]\n',
+            "core/src/airflow/a.py": "",
+            "sdk/pyproject.toml": '[project]\nname = "apache-airflow-task-sdk"\n',
+            "sdk/src/airflow/sdk/b.py": "",
+            "providers/amazon/pyproject.toml": '[project]\nname = "apache-airflow-providers-amazon"\ndependencies = ["apache-airflow-core"]\n',
+            "providers/amazon/src/airflow/providers/amazon/c.py": "",
+        }
+        kept = select_files(files, "apache-airflow")
+        self.assertIn("core/src/airflow/a.py", kept)
+        self.assertIn("sdk/src/airflow/sdk/b.py", kept)
+        self.assertNotIn("providers/amazon/src/airflow/providers/amazon/c.py", kept)  # 따로 설치하는 패키지
+
+
+if __name__ == "__main__":
+    unittest.main()

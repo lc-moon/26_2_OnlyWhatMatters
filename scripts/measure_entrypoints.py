@@ -1,0 +1,193 @@
+"""진입점 코드 추적의 재현율 측정 — 정답 20건에서 "코드만으로 사람이 쓴 정답 이름을 몇 개 찾나".
+
+    py scripts/measure_entrypoints.py          20건 전부
+    py scripts/measure_entrypoints.py 4 19     4·19번만 (CSV 행 순서, 1부터)
+    py scripts/measure_entrypoints.py --off=registration,types  규칙을 끄고 측정(entrypoints.FEATURES)
+
+LLM은 부르지 않는다(비용 0). 수정 커밋 diff만 입력으로 받아 onlywhatmatters/entrypoints.py로 추적한다.
+- 소스: 수정 커밋과 그 부모(고치기 전) 커밋의 공개 저장소 tarball → data/src/에 .py·.pyi와 배포 표시 파일만 캐시(git 제외)
+- 추적은 고치기 전 소스에서 한다(사용자가 쓰는 취약 버전의 코드). 취약 패키지와 그 의존 배포 패키지만 본다
+- 등급: 강한 연결로만 닿음 = 즉시 조치 / 약한 연결이 낌 = 판단 불가 (D-016)
+- eval/candidates.csv는 읽기만 한다. 결과는 data/entrypoints/result.json,
+  정답 보강용 검토 목록(코드가 즉시 조치로 찾았는데 정답에 없는 이름)은 data/entrypoints/review.md
+"""
+
+import csv
+import json
+import sys
+import tarfile
+from pathlib import Path
+
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from analyze_osv import CANDIDATES_PATH, GH_COMMIT_RE, ROOT, github_headers  # noqa: E402
+from onlywhatmatters import entrypoints  # noqa: E402
+from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, changed_lines, default_enabled, entry_points, is_coincidental,  # noqa: E402
+                                         is_skipped, path_of, public_names, select_files, trace)
+
+SRC_DIR = ROOT / "data" / "src"
+OUT_DIR = ROOT / "data" / "entrypoints"
+DOC_SUFFIXES = (".md", ".mdx", ".rst", ".txt")
+REVIEW_PER_CASE = 15
+
+
+def fetch_source(owner, repo, sha, headers):
+    """그 커밋 시점 저장소의 .py·.pyi와 배포 표시 파일 → {경로: 소스}. 한 번 받으면 data/src/에서 읽는다."""
+    cache = SRC_DIR / f"{owner}__{repo}__{sha[:12]}"
+    done = cache / ".complete"
+    if not done.exists():
+        url = f"https://codeload.github.com/{owner}/{repo}/tar.gz/{sha}"
+        with requests.get(url, headers=headers, stream=True, timeout=600) as r:
+            r.raise_for_status()
+            with tarfile.open(fileobj=r.raw, mode="r|gz") as tf:
+                for m in tf:
+                    if not m.isfile():
+                        continue
+                    rel = m.name.split("/", 1)[1] if "/" in m.name else m.name
+                    if not (rel.endswith((".py", ".pyi")) or rel.rsplit("/", 1)[-1] in DIST_MARKERS):
+                        continue
+                    dst = cache / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(tf.extractfile(m).read())
+        done.write_text("ok")
+    files = {}
+    for p in cache.rglob("*"):
+        if p.is_file() and p.name != ".complete":
+            files[p.relative_to(cache).as_posix()] = p.read_text(encoding="utf-8", errors="replace")
+    return files
+
+
+def _path(t, q, strong=True):
+    return " → ".join(f"[{lab}] {n}" if lab != "시작" else n for n, lab in path_of(t, q, strong))
+
+
+def measure(row, headers):
+    pkg = row["package_name"]
+    answers = [a.strip() for a in row["my_answer_function"].split(";") if a.strip()]
+    res = {"answers": answers, "seeds": [], "non_py": [], "modes": {}, "review": []}
+    strong, reached, dead, canon = set(), set(), set(), {}
+    cand = {"즉시 조치": set(), "판단 불가": set()}
+    methods = {"즉시 조치": set(), "판단 불가": set()}
+    for c in [x for x in row["fix_commit_url"].split("; ") if x]:
+        owner, repo, sha = GH_COMMIT_RE.search(c).groups()
+        meta = requests.get(f"https://api.github.com/repos/{owner}/{repo}/commits/{sha}", headers=headers, timeout=60).json()
+        parent = meta["parents"][0]["sha"]
+        old_idx = Index(select_files(fetch_source(owner, repo, parent, headers), pkg))
+        new_idx = Index(select_files(fetch_source(owner, repo, meta["sha"], headers), pkg))
+        seeds = set()
+        for f in meta.get("files", []):
+            fn = f["filename"]
+            if fn.lower().endswith(DOC_SUFFIXES):
+                continue
+            if not fn.endswith(".py"):
+                res["non_py"].append(fn)
+                continue
+            if is_skipped(fn) or not f.get("patch"):
+                continue
+            old_lines, new_lines = changed_lines(f["patch"])
+            if f["status"] != "added":
+                seeds |= old_idx.defs_at(f.get("previous_filename", fn), old_lines)
+            # 고친 후 쪽에서 잡힌 정의도 고치기 전 소스에 같은 이름이 있으면 시작점으로
+            seeds |= {q for q in new_idx.defs_at(fn, new_lines) if q in old_idx.defs}
+        res["seeds"] += sorted(seeds)
+        for a in answers:                        # 정답 이름을 고치기 전 소스의 실제 정의로 맞춘다
+            q = old_idx.resolve(a) or new_idx.resolve(a)
+            if q and q in old_idx.defs:
+                canon.setdefault(a, q)
+        t = trace(old_idx, seeds)
+        res.setdefault("default_enabled", [])
+        res["default_enabled"] += [f"{v} ← {q}" for v, q in default_enabled(old_idx, t, seeds)]
+        strong |= set(t.strong)
+        reached |= set(t.reached)
+        dead |= set(t.dead_ends)
+        ep = entry_points(old_idx, t)
+        for g in cand:
+            cand[g] |= {q for k in ("classes", "factories", "functions") for q in ep[g][k]}
+            methods[g] |= set(ep[g]["method_names"])
+        # 정답 보강용: 즉시 조치로 찾았는데 정답에 없는 이름 — 경로가 짧은 순
+        answer_defs = set(canon.values())
+        extra = sorted((q for q in public_names(old_idx, t.strong) if q not in answer_defs),
+                       key=lambda q: (t.strong[q][0], q))
+        res["review"] += [{"name": q, "depth": t.strong[q][0], "path": _path(t, q)} for q in extra[:REVIEW_PER_CASE]]
+        res.setdefault("weak_why", {})
+        for a, q in canon.items():
+            if q in t.reached and q not in t.strong:
+                res["weak_why"][a] = {"우연 의심": is_coincidental(t, q), "경로": _path(t, q, strong=False)}
+    res["unresolved_answers"] = [a for a in answers if a not in canon]
+    for grade, pool in (("즉시 조치", strong), ("즉시+판단 불가", reached)):
+        found = [a for a, q in canon.items() if q in pool]
+        res["modes"][grade] = {"found": found, "missed": [a for a in canon if a not in found]}
+    res["coincidental"] = [a for a, w in res.get("weak_why", {}).items() if w["우연 의심"]]
+    # 기본 활성이면 패키지를 쓰는 사용자 전부가 즉시 조치 — 정답 이름도 모두 즉시 조치로 센다(따로 표시)
+    if res.get("default_enabled"):
+        res["modes"]["즉시 조치(기본 활성 반영)"] = {"found": list(canon), "missed": []}
+    res["candidates"] = {g: len(v) for g, v in cand.items()}
+    res["method_names"] = {g: len(v) for g, v in methods.items()}
+    res["dead_ends"] = sorted(dead)
+    return res
+
+
+def write_review(results):
+    lines = ["# 정답 보강 검토 목록", "",
+             "코드 추적이 **즉시 조치**(확정 호출로만 이어짐)로 찾았는데 정답(`eval/candidates.csv`)에 없는 공개 이름.",
+             f"건마다 경로가 짧은 순으로 최대 {REVIEW_PER_CASE}개. 정답에 넣을지는 사람이 판단한다(정답 파일은 사람만 고친다).",
+             "넣으면 note에 `코드 추적에서 발견`을 붙인다. 넣지 않을 이름이면 코드가 잘못 이은 것인지 확인한다.", ""]
+    for n, r in sorted(results.items(), key=lambda x: int(x[0])):
+        if not r["review"]:
+            continue
+        lines += [f"## {int(n):02d}. {r['package']}", ""]
+        for x in r["review"]:
+            lines.append(f"- [ ] `{x['name']}` (깊이 {x['depth']})  \n  {x['path']}")
+        lines.append("")
+    (OUT_DIR / "review.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    with open(CANDIDATES_PATH, encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    args = sys.argv[1:]
+    for a in [a for a in args if a.startswith("--off")]:
+        for name in a.split("=", 1)[1].split(","):
+            entrypoints.FEATURES[name] = False
+        args.remove(a)
+    print("규칙:", ", ".join(f"{k}={'켬' if v else '끔'}" for k, v in entrypoints.FEATURES.items()))
+    picks = [int(a) for a in args] or range(1, len(rows) + 1)
+    headers = github_headers()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = OUT_DIR / "result.json"
+    results = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
+    for n in picks:
+        row = rows[n - 1]
+        r = measure(row, headers)
+        results[str(n)] = {"package": row["package_name"], **r}
+        out_path.write_text(json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8")
+        a, u = len(r["answers"]), len(r["unresolved_answers"])
+        s, w = (len(r["modes"][g]["found"]) for g in ("즉시 조치", "즉시+판단 불가"))
+        print(f"{n:02d} {row['package_name']:<24} 고친정의 {len(r['seeds'])} 정답 {a}(못맞춤 {u})  "
+              f"즉시조치로 찾음 {s}/{a - u}  판단불가까지 {w}/{a - u}(우연 의심 {len(r['coincidental'])})  "
+              f"후보 즉시 {r['candidates']['즉시 조치']} 판단불가 {r['candidates']['판단 불가']}  막힘 {len(r['dead_ends'])}"
+              + (f"  .py밖 {len(r['non_py'])}" if r["non_py"] else ""), flush=True)
+    write_review(results)
+    summarize(results)
+
+
+def summarize(results):
+    """범위 안(.py 수정이 있는) 건 전체 합계 — 단계별 비교용 한 줄."""
+    import statistics as st
+    ins = [v for v in results.values() if v["seeds"]]
+    A = sum(len(v["answers"]) - len(v["unresolved_answers"]) for v in ins)
+    s = sum(len(v["modes"]["즉시 조치"]["found"]) for v in ins)
+    sd = sum(len(v["modes"].get("즉시 조치(기본 활성 반영)", v["modes"]["즉시 조치"])["found"]) for v in ins)
+    de = [v["package"] for v in ins if v.get("default_enabled")]
+    w = sum(len(v["modes"]["즉시+판단 불가"]["found"]) for v in ins)
+    c = sum(len(v["coincidental"]) for v in ins)
+    cs = [v["candidates"]["즉시 조치"] for v in ins]
+    cw = [v["candidates"]["판단 불가"] for v in ins]
+    print(f"합계 {len(ins)}건 정답 {A}: 즉시 조치 {s}(기본 활성 반영 {sd}, 기본 활성 {de}) / 판단 불가까지 {w}(우연 의심 {c}, 실제 경로 {w - c}) / "
+          f"후보 즉시 중앙 {st.median(cs)} 최대 {max(cs)} · 판단 불가 중앙 {st.median(cw)} 최대 {max(cw)} 합 {sum(cw)}")
+
+
+if __name__ == "__main__":
+    main()
