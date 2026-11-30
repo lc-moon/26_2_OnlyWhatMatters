@@ -3,6 +3,7 @@
     py scripts/measure_entrypoints.py          20건 전부
     py scripts/measure_entrypoints.py 4 19     4·19번만 (CSV 행 순서, 1부터)
     py scripts/measure_entrypoints.py --off=registration,types  규칙을 끄고 측정(entrypoints.FEATURES)
+    py scripts/measure_entrypoints.py --on=evidence_guess       기본으로 끈 규칙을 켜고 비교
 
 LLM은 부르지 않는다(비용 0). 수정 커밋 diff만 입력으로 받아 onlywhatmatters/entrypoints.py로 추적한다.
 - 소스: 수정 커밋과 그 부모(고치기 전) 커밋의 공개 저장소 tarball → data/src/에 .py·.pyi와 배포 표시 파일만 캐시(git 제외)
@@ -102,6 +103,7 @@ def measure(row, headers):
         reached |= set(t.reached)
         dead |= set(t.dead_ends)
         ep = entry_points(old_idx, t)
+        res["unparsed"] = sorted(set(res.get("unparsed", [])) | set(ep["unparsed"]))
         for g in cand:
             cand[g] |= {q for k in ("classes", "factories", "functions") for q in ep[g][k]}
             methods[g] |= set(ep[g]["method_names"])
@@ -148,9 +150,9 @@ def main():
     with open(CANDIDATES_PATH, encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
     args = sys.argv[1:]
-    for a in [a for a in args if a.startswith("--off")]:
+    for a in [a for a in args if a.startswith(("--off", "--on"))]:
         for name in a.split("=", 1)[1].split(","):
-            entrypoints.FEATURES[name] = False
+            entrypoints.FEATURES[name] = a.startswith("--on")
         args.remove(a)
     print("규칙:", ", ".join(f"{k}={'켬' if v else '끔'}" for k, v in entrypoints.FEATURES.items()))
     picks = [int(a) for a in args] or range(1, len(rows) + 1)
@@ -168,6 +170,7 @@ def main():
         print(f"{n:02d} {row['package_name']:<24} 고친정의 {len(r['seeds'])} 정답 {a}(못맞춤 {u})  "
               f"즉시조치로 찾음 {s}/{a - u}  판단불가까지 {w}/{a - u}(우연 의심 {len(r['coincidental'])})  "
               f"후보 즉시 {r['candidates']['즉시 조치']} 판단불가 {r['candidates']['판단 불가']}  막힘 {len(r['dead_ends'])}"
+              + (f"  읽지 못한 파일 {len(r['unparsed'])}" if r.get("unparsed") else "")
               + (f"  .py밖 {len(r['non_py'])}" if r["non_py"] else ""), flush=True)
     write_review(results)
     summarize(results)

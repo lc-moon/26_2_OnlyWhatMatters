@@ -14,21 +14,34 @@
 - 약한 연결(추정): `x.foo()`처럼 x가 무엇인지 코드에 없는 호출(같은 이름 정의 전부와 잇는다), 이름이 문자열로
   나오는 곳, 속성을 통한 데이터 흐름, 동적 호출(getattr 등), 특수 메서드를 이름으로 추정, 클래스를 값으로 넘김
   → 이 연결이 하나라도 끼면 "판단 불가"
-- 잇지 않음(실행될 수 없다는 근거가 있음): 타입 표시에만 나오는 이름, isinstance·except의 클래스 이름,
-  다른 배포 패키지, 예제·테스트 폴더
+- 잇지 않음(실행될 수 없다는 근거가 있음): 타입 표시에만 나오는 이름(아래 예외), isinstance·except의 클래스 이름
+  (단 isinstance가 실행하는 특수 메서드·Protocol 속성은 약한 연결, D-022), 다른 배포 패키지,
+  설치 설정에 설치 대상으로 적히지 않은 배포 폴더 바로 아래의 시험·문서·예제 폴더(설정을 다 이해하지 못하면 읽는다, D-022)
+
+규칙이 겹칠 때의 우선순위 — 즉시 조치 > 판단 불가 > 제외(D-020, 위험 누락이 오탐보다 치명적)
+- 같은 언급을 한 규칙은 "잇지 않음", 다른 규칙은 "약한 연결"로 보면 약한 연결로 잇는다
+  (타입 표시는 보통 실행되지 않지만 pydantic 필드·FastAPI 매개변수의 타입 표시는 실행된다 → 약한 연결)
+- 같은 정의로 가는 연결이 강·약 둘이면 강한 쪽으로 본다(trace의 strong이 약한 연결 없이 따로 계산된다)
+- 연결을 판단 불가로도 남기지 않고 끊는 규칙은 두지 않는다. 같은 이름 정의가 많거나 import 근거가 없는 추정도
+  판단 불가로 남긴다(D-020). 남은 "잇지 않음"은 위 목록의 실행될 수 없다는 근거가 있는 것뿐이다
 """
 
 import ast
+import configparser
+import fnmatch
 import re
 import tomllib
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
-# 진입점 후보에서 뺄 폴더 — 테스트·문서·예제는 사용자가 가져다 쓰는 코드가 아니다
-SKIP_DIRS = {"tests", "test", "testing", "docs", "doc", "examples", "example", "benchmarks", "benchmark",
-             "samples", "sample"}
-# 배포 폴더 바로 아래에 있으면 패키지가 아닌 개발용 폴더·파일
-TOP_SKIP = {"scripts", "dev", "ci", "docker", "devel_common", "setup", "noxfile", "owlbot", "conftest"}
+# 시험·문서·예제 폴더 이름. 고친 파일 중 이 폴더의 것은 취약점 본체가 아니므로 시작점에서 뺀다(is_skipped).
+# 색인에서는 배포 폴더 바로 아래에 있고 설치 설정에 설치 대상으로 적히지 않았을 때만 뺀다(_not_installed, D-022)
+SKIP_DIRS = {"tests", "docs", "doc", "examples", "example", "benchmarks", "benchmark", "samples", "sample"}
+# 배포 폴더 바로 아래에 흔한 개발용 폴더·파일. 위와 같이 설치 대상이 아니라고 확인될 때만 뺀다
+TOP_SKIP = {"scripts", "dev", "ci", "docker", "devel_common", "setup", "noxfile", "owlbot", "conftest",
+            "test", "testing"}
+# 이 빌드 도구들의 설정만 읽어 "무엇이 설치되는가"를 판단한다. 다른 도구면 모름 → 전부 읽는다
+KNOWN_BACKENDS = ("setuptools", "hatchling", "poetry")
 # 배포 단위 폴더를 알려주는 파일. 모노레포(langgraph·airflow)에서 모듈 경로의 시작점을 정할 때 쓴다
 DIST_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg")
 # 생성자 — 이 메서드가 취약하면 클래스로 객체를 만드는 곳이 곧 호출하는 곳이다
@@ -40,6 +53,13 @@ BUILTIN_DUNDER = {"float": "__float__", "int": "__int__", "str": "__str__", "rep
                   "reversed": "__reversed__", "dir": "__dir__"}
 COMPARE_DUNDER = {ast.Eq: "__eq__", ast.NotEq: "__ne__", ast.Lt: "__lt__", ast.LtE: "__le__", ast.Gt: "__gt__",
                   ast.GtE: "__ge__", ast.In: "__contains__", ast.NotIn: "__contains__"}
+# 산술 연산 a + b → a.__add__ / b.__radd__, a += b → a.__iadd__(없으면 __add__)
+BINOP_DUNDER = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.MatMult: "matmul", ast.Div: "truediv",
+                ast.FloorDiv: "floordiv", ast.Mod: "mod", ast.Pow: "pow", ast.LShift: "lshift", ast.RShift: "rshift",
+                ast.BitOr: "or", ast.BitXor: "xor", ast.BitAnd: "and"}
+UNARY_DUNDER = {ast.USub: "__neg__", ast.UAdd: "__pos__", ast.Invert: "__invert__"}
+# x[k] 읽기·쓰기·지우기
+SUBSCRIPT_DUNDER = {ast.Load: "__getitem__", ast.Store: "__setitem__", ast.Del: "__delitem__"}
 # 11/26 추가 규칙의 스위치. 규칙을 하나 넣을 때마다 정답 재현율이 유지되는지 측정으로 확인하고,
 # 떨어뜨리는 규칙은 끈다(D-016). 측정 스크립트의 --off로 하나씩 끄고 비교할 수 있다
 FEATURES = {
@@ -47,7 +67,9 @@ FEATURES = {
     "class_arg": True,         # 클래스를 다른 호출에 인자로 넘김(Middleware(UserTokenMiddleware)) → 강한 연결
     "colon_string": True,      # "모듈:이름" 문자열(uvicorn 앱 경로·진입점 표) → 강한 연결
     "object_var": True,        # 객체 변수(app = FastAPI())는 인자로 넘길 때만 강한 연결, 꺼내 쓰기(app.mount)는 약한 연결
-    "evidence_guess": True,    # 근거 있는 추정만: 부르는 쪽 모듈이 대상 모듈을 import(함수 안 포함)하거나 같은 모듈일 때
+    # 근거 있는 추정만: 부르는 쪽 모듈이 대상 모듈을 import(함수 안 포함)하거나 같은 모듈일 때. 근거 없는 추정을
+    # 판단 불가로도 남기지 않고 끊는 규칙이라 기본으로 끈다(D-020). 비교 측정용으로만 남김(--on=evidence_guess)
+    "evidence_guess": False,
     "default_settings": True,  # 기본 설정 표에 문자열로 든 취약 경로 → 기본 활성 표시(scrapy SPIDER_MIDDLEWARES_BASE)
     "types": True,             # 타입 추론 강화(a or b, 타입 표시된 매개변수 → self 속성, 클래스 본문 기본값, 모듈 목록 반복)
     "class_alias": True,       # 클래스 별칭(MemorySaver = InMemorySaver)은 같은 클래스로 본다
@@ -58,10 +80,165 @@ MUTATORS = {"append", "extend", "insert", "add", "update", "setdefault", "__seti
 
 
 def is_skipped(path):
+    """고친 파일이 시험·문서·예제인가 — **시작점(취약한 정의)을 고를 때만** 쓴다. 수정 커밋은 보통 시험 코드도
+    함께 고치는데, 그 시험 함수는 취약점 본체가 아니다. 색인에서 읽을지는 _not_installed가 따로 정한다."""
     parts = path.split("/")
     name = parts[-1]
-    return (any(p in SKIP_DIRS or p.startswith("example") for p in parts[:-1]) or name.startswith("test_")
-            or name.endswith("_test.py") or name == "conftest.py")
+    if any(p in SKIP_DIRS or p.startswith("example") for p in parts[:-1]):
+        return True
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
+def _is_devname(top):
+    return top in SKIP_DIRS or top in TOP_SKIP or top.startswith(("example", "test_"))
+
+
+def _literal_strs(node):
+    """ast 식이 글자 그대로의 문자열 목록이면 그 목록, 아니면 None."""
+    if isinstance(node, (ast.List, ast.Tuple)) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts):
+        return [e.value for e in node.elts]
+    return None
+
+
+def _setup_py_installed(src):
+    """setup.py의 setup(packages=..., py_modules=...)에서 설치 대상 최상위 이름 패턴을 읽는다(실행하지 않고 ast로).
+    → (패턴 목록, 설치 대상을 적었는가) 또는 None(모름: 못 읽음, 글자 그대로가 아님, 빌드 명령을 바꿈 등)."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return None
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and (_dotted(n.func) or "").rsplit(".", 1)[-1] == "setup"]
+    if len(calls) != 1:
+        return None
+    kw = {k.arg: k.value for k in calls[0].keywords}
+    if None in kw or "cmdclass" in kw:          # **설정 펼치기·빌드 명령 교체 → 무엇이 설치될지 글자로 알 수 없다
+        return None
+    pd = kw.get("package_dir")
+    if pd is not None and not (isinstance(pd, ast.Dict) and len(pd.keys) == 1 and isinstance(pd.keys[0], ast.Constant)
+                               and pd.keys[0].value == "" and isinstance(pd.values[0], ast.Constant) and pd.values[0].value == "src"):
+        return None
+    pats, declared = [], False
+    if "packages" in kw:
+        v = kw["packages"]
+        names = _literal_strs(v)
+        if names is None and isinstance(v, ast.Call) and (_dotted(v.func) or "").rsplit(".", 1)[-1] in ("find_packages", "find_namespace_packages"):
+            inc = {k.arg: k.value for k in v.keywords}.get("include")
+            names = _literal_strs(inc) if inc is not None else None
+        if names is None:
+            return None
+        pats += names
+        declared = True
+    if "py_modules" in kw:
+        names = _literal_strs(kw["py_modules"])
+        if names is None:
+            return None
+        pats += names
+        declared = True
+    return pats, declared
+
+
+def _installed_names(files, r):
+    """배포 폴더 r의 설치 설정에서 "설치되는 최상위 패키지·모듈 이름" 패턴(fnmatch)을 읽는다.
+    설정이 설치 대상을 **글자 그대로** 적었고 그 뜻을 다 이해할 때만 목록을 돌려주고, 아니면 None(모름 → 전부 읽는다).
+    자동 탐색(find_packages()), 빌드 훅(hatch_build.py 등), 경로 바꾸기(package-dir), 모르는 빌드 도구는 모두 None —
+    설정 밖 파일이 설치될 수 있기 때문이다(D-022: 빼는 쪽은 확실할 때만)."""
+    pre = f"{r}/" if r else ""
+    if pre + "hatch_build.py" in files:
+        return None
+    pats, declared = [], False
+    txt = files.get(pre + "pyproject.toml")
+    if txt:
+        try:
+            data = tomllib.loads(txt)
+        except tomllib.TOMLDecodeError:
+            return None
+        backend = data.get("build-system", {}).get("build-backend", "")
+        if backend and not any(b in backend for b in KNOWN_BACKENDS):
+            return None
+        tool = data.get("tool", {})
+        st = tool.get("setuptools", {})
+        if "package-dir" in st and st["package-dir"] != {"": "src"}:
+            return None
+        pk = st.get("packages")
+        if isinstance(pk, list):
+            pats += pk
+            declared = True
+        elif isinstance(pk, dict):
+            find = pk.get("find", {})
+            if not find.get("include") or any(w not in (".", "src") for w in find.get("where", ["."])):
+                return None
+            pats += find["include"]
+            declared = True
+        if "py-modules" in st:
+            pats += st["py-modules"]
+            declared = True
+        hatch = tool.get("hatch", {}).get("build", {})
+        wheel = hatch.get("targets", {}).get("wheel", {})
+        if "hooks" in hatch or "hooks" in wheel or any(k in d for d in (hatch, wheel)
+                                                       for k in ("include", "only-include", "force-include", "sources")):
+            return None
+        if "packages" in wheel or "packages" in hatch:
+            pats += [p.rstrip("/").rsplit("/", 1)[-1] for p in wheel.get("packages", hatch.get("packages", []))]
+            declared = True
+        poetry = tool.get("poetry", {})
+        if "include" in poetry:
+            return None
+        if "packages" in poetry:
+            for item in poetry["packages"]:
+                if not isinstance(item, dict) or item.get("from", ".") not in ("src", "."):
+                    return None
+                pats.append(item["include"].split("/")[0])
+            declared = True
+    txt = files.get(pre + "setup.cfg")
+    if txt:
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read_string(txt)
+        except configparser.Error:
+            return None
+        if cp.has_option("options", "package_dir") and cp.get("options", "package_dir").strip() not in ("", "=src"):
+            return None
+        if cp.has_option("options", "packages"):
+            v = cp.get("options", "packages").strip()
+            if v.startswith("find"):
+                inc = cp.get("options.packages.find", "include", fallback="").split()
+                if not inc:
+                    return None
+                pats += inc
+            else:
+                pats += [x.strip() for x in re.split(r"[\n,]", v) if x.strip()]
+            declared = True
+        if cp.has_option("options", "py_modules"):
+            pats += [x.strip() for x in re.split(r"[\n,]", cp.get("options", "py_modules")) if x.strip()]
+            declared = True
+    txt = files.get(pre + "setup.py")
+    if txt:
+        got = _setup_py_installed(txt)
+        if got is None:
+            return None
+        pats += got[0]
+        declared = declared or got[1]
+    if not declared:
+        return None                             # 설치 대상을 적지 않음 = 빌드 도구의 자동 탐색 → 모름
+    return [p.split(".")[0] for p in pats]
+
+
+def _not_installed(path, roots, installed):
+    """설치되지 않아 사용자가 쓸 수 없다고 **확실한** 파일인가. 배포 폴더 바로 아래의 시험·문서·예제·개발용
+    폴더(또는 파일)이고, 그 배포의 설치 설정이 그 이름을 설치 대상으로 적지 않았을 때만 그렇다.
+    더 깊은 곳(패키지 안)의 tests·examples 등은 import될 수 있으므로 읽는다(D-022)."""
+    r = root_of(path, roots)
+    if r not in roots or installed.get(r) is None:
+        return False
+    rel = path[len(r) + 1:] if r else path
+    if rel.startswith("src/"):
+        rel = rel[4:]
+    top = rel.split("/")[0]
+    if "/" not in rel:
+        top = top.rsplit(".", 1)[0]             # 배포 폴더 바로 아래 파일(conftest.py 등) → 모듈 이름
+    if not _is_devname(top):
+        return False
+    return not any(fnmatch.fnmatchcase(top, p) for p in installed[r])
 
 
 def changed_lines(patch):
@@ -121,7 +298,7 @@ def module_names(py_paths, all_paths):
         parts = rel[:-3].split("/") if rel.endswith(".py") else rel[:-4].split("/")
         if parts[-1] == "__init__":
             parts = parts[:-1]
-        if parts and parts[0] not in TOP_SKIP and all(p.isidentifier() for p in parts):
+        if parts and all(p.isidentifier() for p in parts):
             out[path] = ".".join(parts)
     return out
 
@@ -130,31 +307,102 @@ def _norm(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def _req_name(spec):
+    return _norm(re.split(r"[\s<>=!~;\[(@]", spec.strip(), maxsplit=1)[0])
+
+
+def _setup_py_meta(src):
+    """setup.py를 실행하지 않고 ast로 setup(name=..., install_requires=[...])의 글자 그대로인 값만 읽는다.
+    → (이름 또는 None, 의존성 목록 또는 None). install_requires가 변수·함수 결과라 못 읽으면 의존성은 None(모름)."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return None, None
+    consts = {}                                 # 모듈 최상위 REQUIRES = [...] 같은 목록 상수
+    for s in tree.body:
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+            consts[s.targets[0].id] = s.value
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Call) and (_dotted(n.func) or "").rsplit(".", 1)[-1] == "setup"):
+            continue
+        kw = {k.arg: k.value for k in n.keywords if k.arg}
+        name = kw.get("name")
+        name = name.value if isinstance(name, ast.Constant) and isinstance(name.value, str) else None
+        req = kw.get("install_requires")
+        if isinstance(req, ast.Name):
+            req = consts.get(req.id)
+        if req is None and "install_requires" not in kw:
+            return name, []
+        if isinstance(req, (ast.List, ast.Tuple)) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in req.elts):
+            return name, [_req_name(e.value) for e in req.elts]
+        return name, None
+    return None, None
+
+
+def _dist_meta(files, r):
+    """배포 폴더 r의 (이름, 의존성 목록). 의존성을 읽지 못하면 None(모름 — 호출한 쪽이 전부 남긴다).
+    pyproject [project] → poetry → setup.cfg → setup.py 순으로 본다(setup.py는 실행하지 않고 ast로 읽는다)."""
+    pre = f"{r}/" if r else ""
+    name, deps = None, None
+    txt = files.get(pre + "pyproject.toml")
+    if txt:
+        try:
+            data = tomllib.loads(txt)
+        except tomllib.TOMLDecodeError:
+            data = {}
+        proj = data.get("project", {})
+        poetry = data.get("tool", {}).get("poetry", {})
+        if proj.get("name"):
+            name = proj["name"]
+            if "dependencies" not in proj.get("dynamic", []):
+                deps = [_req_name(d) for d in proj.get("dependencies", [])]
+        elif poetry.get("name"):
+            name = poetry["name"]
+            deps = [_norm(d) for d in poetry.get("dependencies", {}) if d.lower() != "python"]
+        if name and deps is not None:
+            return name, deps
+    txt = files.get(pre + "setup.cfg")
+    if txt:
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read_string(txt)
+            name = name or cp.get("metadata", "name", fallback=None)
+            if cp.has_option("options", "install_requires"):
+                deps = [_req_name(x) for x in cp.get("options", "install_requires").splitlines() if x.strip()]
+        except configparser.Error:
+            pass
+        if name and deps is not None:
+            return name, deps
+    txt = files.get(pre + "setup.py")
+    if txt:
+        n, d = _setup_py_meta(txt)
+        name = name or n
+        if d is not None:
+            deps = d
+    return name, deps
+
+
 def select_files(files, package):
     """취약 패키지(OSV 이름)의 배포 폴더와, 그 배포가 의존하는 같은 저장소 안의 배포 폴더만 남긴다.
     같은 제품을 나눈 패키지(apache-airflow → core·task-sdk)는 함께 설치되므로 포함하고(D-008),
     별도로 설치하는 패키지(airflow provider, langgraph-checkpoint-sqlite)는 뺀다 — 다른 패키지를 거친
     경로는 정답 규칙(D-004)대로 범위 밖이며 §3 "다른 패키지를 거친 간접 호출" 리스크로 따로 다룬다.
-    이름이 맞는 배포 폴더를 못 찾으면(setup.py만 있는 저장소 등) 전부 남긴다."""
+    이름이 맞는 배포 폴더를 못 찾거나, 따라가는 배포의 의존성을 읽지 못하면(setup.py에서 변수로 계산 등) 전부 남긴다
+    — 모르면 넓게 본다(과잉은 괜찮고 누락은 안 된다, D-020)."""
     roots = dist_roots(list(files))
     meta = {}
     for r in roots:
-        txt = files.get(f"{r}/pyproject.toml" if r else "pyproject.toml")
-        if not txt:
-            continue
-        try:
-            proj = tomllib.loads(txt).get("project", {})
-        except tomllib.TOMLDecodeError:
-            continue
-        if proj.get("name"):
-            deps = [_norm(re.split(r"[\s<>=!~;\[(@]", d, maxsplit=1)[0]) for d in proj.get("dependencies", [])]
-            meta[_norm(proj["name"])] = (r, deps)
+        name, deps = _dist_meta(files, r)
+        if name:
+            meta.setdefault(_norm(name), (r, deps))
     if _norm(package) not in meta:
         return files
     keep, q = set(), deque([_norm(package)])
     while q:
         name = q.popleft()
         if name in meta and meta[name][0] not in keep:
+            if meta[name][1] is None:
+                return files                    # 의존성을 모르는 배포 — 무엇이 함께 설치되는지 몰라 전부 남긴다
             keep.add(meta[name][0])
             q.extend(meta[name][1])
     return {p: s for p, s in files.items() if root_of(p, roots) in keep or p.rsplit("/", 1)[-1] in DIST_MARKERS}
@@ -175,7 +423,7 @@ class Def:
 @dataclass
 class Edge:
     user: str          # 쓰는 쪽 정의
-    kind: str          # resolved / guess / string / dataflow / dynamic
+    kind: str          # resolved / guess / string / string_name / annotation(실행될 수 있는 타입 표시) / dynamic
     how: str = "call"  # call(호출) / arg(다른 호출의 인자로 넘김) / ref(그 밖에 값으로 씀)
     fanout: int = 1    # 추정 연결이 같은 이름의 정의 몇 개와 이어졌나(클수록 잡음)
 
@@ -288,6 +536,42 @@ def _is_dynamic(fn):
     return False
 
 
+def _unnamed_call(fn, stored_attrs, defined):
+    """함수 안에 이름 없는 호출이 있나 — 무엇을 부르는지 이름으로 정해지지 않아 막힌 곳과 이어질 수 있는 호출(D-020 절충안).
+    - 표에서 꺼내 부름: handlers[k](), self._handlers[k]()
+    - 변수·매개변수에 담긴 함수를 부름: fn = table.get(k); fn(), def run(callback): callback()
+    - 속성에 담긴 함수를 부름: args.dispatch_function(args) — 그 이름의 정의가 패키지에 없고,
+      어딘가에서 함수를 그 이름의 속성·키워드로 넣는다(set_defaults(dispatch_function=f), obj.cb = f)"""
+    a = fn.args
+    local = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs} | {x.arg for x in (a.vararg, a.kwarg) if x}
+    local |= {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    local -= {"self", "cls"}
+    for c in ast.walk(fn):
+        if not isinstance(c, ast.Call):
+            continue
+        f = c.func
+        if isinstance(f, ast.Subscript):
+            return True
+        if isinstance(f, ast.Name) and f.id in local:
+            return True
+        if isinstance(f, ast.Attribute) and f.attr in stored_attrs and f.attr not in defined:
+            return True
+    return False
+
+
+def _stored_attr_names(trees):
+    """함수·메서드를 값으로 넣는 속성·키워드 이름: obj.cb = f, set_defaults(dispatch_function=Cls.cmd), cb=lambda: …"""
+    out = set()
+    is_ref = lambda v: isinstance(v, (ast.Name, ast.Attribute, ast.Lambda))
+    for tree in trees:
+        for n in ast.walk(tree):
+            if isinstance(n, ast.keyword) and n.arg and is_ref(n.value):
+                out.add(n.arg)
+            elif isinstance(n, ast.Assign) and is_ref(n.value):
+                out |= {x.attr for x in n.targets if isinstance(x, ast.Attribute)}
+    return out
+
+
 class Index:
     """패키지 소스 전체의 정의·import·참조 색인."""
 
@@ -306,16 +590,24 @@ class Index:
         self.writes = defaultdict(lambda: defaultdict(set))  # 클래스 → {속성: 그 속성에 쓰는 메서드}
         self.reads = defaultdict(set)           # 메서드 → 읽는 self 속성
         self.dynamic = set()                    # 동적 호출이 있는 정의
+        # 클래스를 모르는 객체의 특수 메서드 사용(x[k], a + b, float(x) …) → {특수 메서드 이름: 쓰는 정의}.
+        # 같은 이름 메서드 전부와의 추정 연결과 같지만, x[k]처럼 어디에나 있는 문법이라 연결을 다 만들지 않고 추적 때 꺼내 쓴다
+        self.dunder_users = defaultdict(set)
         self.trees = {}
         self.stub_returns = {}                  # .pyi에 적힌 반환 타입(정의 qname → 타입 경로)
-        paths = [p for p in files if p.endswith((".py", ".pyi")) and not is_skipped(p)]
+        self.unparsed = []                      # 문법 오류로 읽지 못한 모듈 파일 — 그 안의 경로를 놓쳤을 수 있다
+        roots = dist_roots(all_paths or list(files))
+        installed = {r: _installed_names(files, r) for r in roots}
+        paths = [p for p in files if p.endswith((".py", ".pyi")) and not _not_installed(p, roots, installed)]
         names = module_names(paths, all_paths or list(files))
         stubs = {}
         for path, mod in names.items():
             try:
                 tree = ast.parse(files[path])
             except (SyntaxError, ValueError):
-                continue                        # 파이썬 2 문법·템플릿 등은 건너뛴다
+                # 파이썬 2 문법·템플릿 등. 건너뛰되 기록한다 — 이 패키지는 "여유 있음"을 내지 않고 판단 불가로 올린다(D-020)
+                self.unparsed.append(path)
+                continue
             if path.endswith(".pyi"):
                 stubs[mod] = tree
             else:
@@ -543,6 +835,8 @@ class Index:
         """함수가 돌려주는 객체의 클래스와 self 속성의 클래스를 모은다. 반환 타입 표시(.pyi 포함),
         `return C(...)`, `return 다른함수(...)`, `self.x = C(...)`를 쓴다. 연쇄를 위해 몇 번 반복."""
         funcs = [d for d in self.defs.values() if d.kind in ("function", "method")]
+        stored = _stored_attr_names(tree for _, tree, _ in self.trees.values())
+        defined = {s for s, qs in self.by_short.items() if any(self.defs[q].kind in ("function", "method", "class") for q in qs)}
         for q, (mod, ann) in self.stub_returns.items():
             if q in self.defs:
                 c = self._class_of(mod, ann)
@@ -553,7 +847,7 @@ class Index:
                 c = self._class_of(d.module, d.node.returns)
                 if c:
                     self.returns[d.qname].add(c)
-            if _is_dynamic(d.node):
+            if _is_dynamic(d.node) or _unnamed_call(d.node, stored, defined):
                 self.dynamic.add(d.qname)
         if FEATURES["types"]:
             for d in [d for d in self.defs.values() if d.kind == "class"]:
@@ -707,6 +1001,31 @@ class Index:
         return self.resolve(f"{base}.{rest}" if rest else base)
 
     # ── 4. 참조 모으기 ───────────────────────────────────
+    def protocol_members(self, q):
+        """클래스 q가 Protocol(조상 포함)이면 그 멤버 이름들(특수 메서드 제외), 아니면 빈 집합."""
+        chain, todo = [], [q]
+        while todo:
+            c = todo.pop()
+            if c in chain or c not in self.defs:
+                continue
+            chain.append(c)
+            todo += self.bases.get(c, [])
+        bases = [b.value if isinstance(b, ast.Subscript) else b for c in chain for b in self.defs[c].node.bases]
+        if not any((_dotted(b) or "").rsplit(".", 1)[-1] == "Protocol" for b in bases):
+            return set()
+        names = set()
+        for c in chain:
+            for s in self.defs[c].node.body:
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    names.add(s.name)
+                elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
+                    names.add(s.target.id)
+        return {n for n in names if not (n.startswith("__") and n.endswith("__"))}
+
+    def dunder_fanout(self, name):
+        """같은 이름의 특수 메서드 정의 수(추정 연결의 fanout)."""
+        return sum(1 for q in self.by_short.get(name, []) if self.defs[q].kind == "method")
+
     def _link(self, target, user, kind, how="call", fanout=1):
         if target and target != user and target in self.defs:
             self.uses[target].append(Edge(user, kind, how, fanout))
@@ -736,12 +1055,13 @@ class Index:
             return True
         return any(r == tm or tm.startswith(r + ".") for r in self.refs.get(um, ()))
 
-    def _guess(self, name, user, how="call", dunder_ok=False):
-        """x가 무엇인지 모르는 x.name → 같은 이름의 정의 전부와 추정으로 잇는다."""
-        if name.startswith("__") and name.endswith("__") and not dunder_ok:
-            return                              # __init__ 같은 특수 메서드는 모든 클래스에 있어 잇지 않는다
-        kinds = ("method",) if dunder_ok else ("function", "method", "class")
-        cands = [q for q in self.by_short.get(name, []) if self.defs[q].kind in kinds and self._evidence(user, q)]
+    def _guess(self, name, user, how="call"):
+        """x가 무엇인지 모르는 x.name → 같은 이름의 정의 전부와 추정으로 잇는다.
+        문법이 부르는 특수 메서드(x[k] 등)는 dunder_users로 따로 모은다(_RefVisitor._dunder)."""
+        if name.startswith("__") and name.endswith("__"):
+            return                              # x.__init__ 같은 직접 언급은 모든 클래스에 있어 잇지 않는다
+        cands = [q for q in self.by_short.get(name, []) if self.defs[q].kind in ("function", "method", "class")
+                 and self._evidence(user, q)]
         for q in cands:
             self._link(q, user, "guess", how, len(cands))
 
@@ -848,7 +1168,9 @@ class Index:
 
 
 class _RefVisitor(ast.NodeVisitor):
-    """한 정의 안의 참조를 모은다. 타입 표시·isinstance·except의 클래스 이름은 실행될 수 없는 언급이라 잇지 않는다."""
+    """한 정의 안의 참조를 모은다. 타입 표시·isinstance·except의 클래스 이름은 실행될 수 없는 언급이라 잇지 않는다
+    (isinstance가 실행하는 특수 메서드·Protocol 속성은 따로 추정 연결, except는 메타클래스를 거치지 않음 — CPython
+    errors.c의 PyType_IsSubtype, 3.9·3.12·3.14 확인)."""
 
     def __init__(self, idx, mod, user, cls, local_imports, local_names, local_types, self_names):
         self.idx, self.mod, self.user, self.cls = idx, mod, user, cls
@@ -862,12 +1184,18 @@ class _RefVisitor(ast.NodeVisitor):
             return "call"
         return "arg" if id(node) in self.args else "ref"
 
-    # 타입 표시는 실행되지 않는다(언급만) — 기본값·본문·데코레이터만 본다
+    # 타입 표시는 보통 실행되지 않지만(언급만), 매개변수 타입 표시는 FastAPI가 요청 본문을 그 클래스로 검증하며 실행하고
+    # 클래스 필드의 타입 표시는 pydantic이 실행한다 → 이 둘만 약한 연결(타입표시)로 잇는다(D-020: 제외보다 판단 불가가 이긴다).
+    # 지역 변수 타입 표시는 잇지 않는다. 반환 타입 표시는 "객체를 돌려주는 함수"(강한 연결)로 따로 쓴다
     def visit_FunctionDef(self, node):
         for d in node.decorator_list:
             self.visit(d)
         for x in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
             self.visit(x)
+        a = node.args
+        for arg in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
+            if arg.annotation is not None:
+                self._annotation(arg.annotation)
         for s in node.body:
             self.visit(s)
 
@@ -878,6 +1206,24 @@ class _RefVisitor(ast.NodeVisitor):
             self.visit(node.value)
         if not isinstance(node.target, ast.Name):
             self.visit(node.target)
+        elif self.cls and self.user == self.cls:
+            self._annotation(node.annotation)    # 클래스 본문의 필드 선언(pydantic 모델 필드)
+
+    def _annotation(self, node):
+        """타입 표시 안의 이름(Optional[X]·list[X]·"X" 포함) → 약한 연결."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                node = ast.parse(node.value, mode="eval").body
+            except SyntaxError:
+                return
+        dotted = _dotted(node)
+        if dotted:
+            if dotted.split(".")[0] not in self.local_names:
+                q = self.idx._resolve_in_scope(self.mod, dotted, self.local_imports)
+                self.idx._link(q, self.user, "annotation", "ref")
+            return
+        for child in ast.iter_child_nodes(node):
+            self._annotation(child)
 
     def visit_arg(self, node):
         return
@@ -890,14 +1236,48 @@ class _RefVisitor(ast.NodeVisitor):
         fname = node.func.id if isinstance(node.func, ast.Name) else None
         if fname in ("isinstance", "issubclass") and fname not in self.local_names:
             if node.args:
-                self.visit(node.args[0])        # 두 번째 인자(클래스)는 검사용 언급
+                self.visit(node.args[0])
+            # 종류 검사는 클래스 코드를 실행하지 않지만, 메타클래스의 __instancecheck__·__subclasscheck__와
+            # ABC의 __subclasshook__는 검사할 때 실행된다 → 그 이름의 메서드 전부와 추정 연결(D-022)
+            for name in ("__instancecheck__", "__subclasscheck__", "__subclasshook__"):
+                self.idx.dunder_users[name].add(self.user)
+            if len(node.args) > 1:
+                self._type_check(node.args[1])
             return
+        if fname in ("getattr", "hasattr") and fname not in self.local_names:
+            self._attr_unknown()                # getattr(x, "foo")도 x.foo와 같다
         if fname in BUILTIN_DUNDER and fname not in self.local_names and node.args:
             self._dunder(BUILTIN_DUNDER[fname], node.args[0])
         self._registration_call(node)
         self.calls.add(id(node.func))
         self.args |= {id(a) for a in node.args} | {id(k.value) for k in node.keywords}
         self.generic_visit(node)
+
+    def _type_check(self, node):
+        """isinstance의 두 번째 인자. 클래스 이름(과 그 튜플)은 검사용 언급이라 잇지 않는다. 그 밖의 식은 실행된다
+        (get_types() 호출, self.allowed 속성 읽기 → property일 수 있음) → 보통 식처럼 읽는다.
+        Protocol 클래스면 파이썬 3.11 이하는 검사하며 객체의 같은 이름 속성을 hasattr로 실제로 읽는다(property·
+        __getattr__ 실행, CPython typing.py 3.9·3.11 확인. 3.12부터는 getattr_static이라 실행 안 함) → 사용자가 어느
+        버전을 쓸지 모르므로 멤버 이름마다 추정 연결(D-022)."""
+        idx = self.idx
+        for e in (node.elts if isinstance(node, ast.Tuple) else [node]):
+            dotted = _dotted(e)
+            if not dotted:
+                self.visit(e)
+                continue
+            if dotted.split(".")[0] in self.local_names | self.self_names:
+                if isinstance(e, ast.Attribute):
+                    self.visit(e)               # 지역 변수·self의 속성 읽기 — property면 실행된다
+                continue
+            q = idx._resolve_in_scope(self.mod, dotted, self.local_imports)
+            if q and idx.defs[q].kind == "class":
+                members = idx.protocol_members(q)
+                for m in members:
+                    idx._guess(m, self.user)
+                if members:
+                    idx.dunder_users["__getattr__"].add(self.user)
+            elif isinstance(e, ast.Attribute):
+                self.visit(e)
 
     def _registration_call(self, node):
         """`app.include_router(router)`·`app.add_exception_handler(E, handler)`처럼 모듈 수준 객체(app)의 메서드에
@@ -946,6 +1326,9 @@ class _RefVisitor(ast.NodeVisitor):
     def _dunder(self, name, operand):
         """특수 메서드 대응표: float(x) → x.__float__. x의 클래스를 알면 확정, 모르면 그 이름의 메서드 전부로 추정."""
         idx = self.idx
+        if isinstance(operand, (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Dict, ast.Set,
+                                ast.ListComp, ast.DictComp, ast.SetComp)):
+            return                              # 문자열·숫자·목록 같은 내장 타입 — 패키지의 특수 메서드가 아니다
         cls = None
         if isinstance(operand, ast.Name) and operand.id in self.self_names:
             cls = self.cls
@@ -955,7 +1338,31 @@ class _RefVisitor(ast.NodeVisitor):
             idx._link(idx.lookup_attr(cls, name), self.user, "resolved")
             self._overrides(cls, name)
         else:
-            idx._guess(name, self.user, dunder_ok=True)
+            idx.dunder_users[name].add(self.user)   # 그 이름의 메서드 전부와 추정 연결(_steps에서 꺼내 씀)
+
+    def visit_Subscript(self, node):
+        self._dunder(SUBSCRIPT_DUNDER.get(type(node.ctx), "__getitem__"), node.value)
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node):
+        n = BINOP_DUNDER.get(type(node.op))
+        if n:
+            self._dunder(f"__{n}__", node.left)
+            self._dunder(f"__r{n}__", node.right)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node):
+        n = BINOP_DUNDER.get(type(node.op))
+        if n:
+            self._dunder(f"__i{n}__", node.target)
+            self._dunder(f"__{n}__", node.target)
+            self._dunder(f"__r{n}__", node.value)
+        self.generic_visit(node)
+
+    def visit_UnaryOp(self, node):
+        if type(node.op) in UNARY_DUNDER:
+            self._dunder(UNARY_DUNDER[type(node.op)], node.operand)
+        self.generic_visit(node)
 
     def visit_Name(self, node):
         if isinstance(node.ctx, ast.Load) and node.id not in self.local_names and node.id not in self.local_types:
@@ -985,6 +1392,8 @@ class _RefVisitor(ast.NodeVisitor):
                 idx._link(idx.lookup_attr(b, attrs[0]), self.user, "resolved", how)
             for a in attrs[1:]:
                 idx._guess(a, self.user, how)
+            if attrs[1:]:
+                self._attr_unknown()
             self.generic_visit(base)
             return
         if isinstance(base, ast.Name) and base.id not in self.local_names:
@@ -998,20 +1407,44 @@ class _RefVisitor(ast.NodeVisitor):
                     break
             for a in attrs[resolved_upto:]:
                 idx._guess(a, self.user, how)
+            if resolved_upto < len(attrs):
+                self._attr_unknown()
             return
         for a in attrs:
             idx._guess(a, self.user, how)
+        self._attr_unknown()
         self.visit(base)
 
+    def _attr_unknown(self):
+        """종류를 모르는 객체의 속성 읽기(x.foo). 그 객체에 foo가 없으면 클래스의 __getattr__가, 언제나
+        __getattribute__가 대신 실행된다 → 그 이름의 메서드 전부와 추정 연결(추적이 닿을 때 꺼내 씀, D-023)."""
+        for name in ("__getattr__", "__getattribute__"):
+            self.idx.dunder_users[name].add(self.user)
+
     def _chain(self, cls, attrs, how, overrides):
-        """클래스를 아는 객체의 속성 경로(self.a.b(), p.parse()): 속성 타입을 따라 확정으로 잇고, 끊기면 추정."""
+        """클래스를 아는 객체의 속성 경로(self.a.b(), p.parse()): 속성 타입을 따라 확정으로 잇고, 끊기면 추정.
+        클래스에 __getattribute__가 있으면 속성을 읽을 때마다, 없는 속성이면 __getattr__가 실행된다 → 확정으로 잇는다(D-023)."""
         idx, cur = self.idx, cls
         for i, a in enumerate(attrs):
             last = i == len(attrs) - 1
+            if cur and idx.defs.get(cur) and idx.defs[cur].kind == "class":
+                idx._link(idx.lookup_attr(cur, "__getattribute__"), self.user, "resolved")
             m = idx.lookup_attr(cur, a) if cur else None
             if not m:
+                if cur and idx.defs.get(cur) and idx.defs[cur].kind == "class":
+                    # 색인에 없는 속성은 __init__에서 만든 인스턴스 속성일 수도 있어(그러면 __getattr__는 안 돈다) 약한 연결.
+                    # 하위 클래스 객체일 수도 있으므로 하위 클래스의 __getattr__도 잇는다
+                    subs, todo = [cur], list(idx.subclasses.get(cur, []))
+                    while todo:
+                        c = todo.pop()
+                        if c not in subs:
+                            subs.append(c)
+                            todo += idx.subclasses.get(c, [])
+                    for c in subs:
+                        idx._link(idx.lookup_attr(c, "__getattr__"), self.user, "guess", how)
                 for rest in attrs[i:]:
                     idx._guess(rest, self.user, how if rest == attrs[-1] else "ref")
+                self._attr_unknown()
                 return
             if m in idx.defs and idx.defs[m].kind != "class":
                 idx._link(m, self.user, "resolved", how if last else "ref")
@@ -1066,7 +1499,12 @@ class Trace:
 def _edge_label(e):
     if e.kind == "resolved":
         return "호출" if e.how == "call" else "등록·참조"
-    return {"guess": "추정", "string": "문자열경로", "string_name": "문자열이름"}.get(e.kind, e.kind) + f"({e.fanout})"
+    return ({"guess": "추정", "string": "문자열경로", "string_name": "문자열이름", "annotation": "타입표시"}.get(e.kind, e.kind)
+            + f"({e.fanout})")
+
+
+# 이름이 같다는 것만으로 이은 연결의 표시 — 같은 이름 정의가 둘 이상이면 우연일 수 있다(우연 의심 판별)
+GUESS_LABELS = ("추정(", "특수메서드추정(", "문자열이름(")
 
 
 def _steps(idx, cur, seeds, max_fanout):
@@ -1100,6 +1538,11 @@ def _steps(idx, cur, seeds, max_fanout):
             out.append((e.user, False, "객체흐름"))
             continue
         out.append((e.user, e.strong(d.kind), _edge_label(e)))
+    if d.kind == "method" and d.qname.rsplit(".", 1)[-1] in idx.dunder_users:
+        name = d.qname.rsplit(".", 1)[-1]
+        fan = idx.dunder_fanout(name)
+        if max_fanout is None or fan <= max_fanout:
+            out += [(u, False, f"특수메서드추정({fan})") for u in idx.dunder_users[name] if u != cur and idx._evidence(u, cur)]
     if d.kind == "method":
         out.append((d.parent, True, "메서드→클래스"))   # 사용자는 클래스로 객체를 만들어 메서드를 부른다
         if cur.rsplit(".", 1)[-1] in CONSTRUCTORS:
@@ -1139,12 +1582,13 @@ def _factories(idx, cls):
     return cache.get(cls, ())
 
 
-def trace(idx, seeds, max_fanout=5):
+def trace(idx, seeds, max_fanout=None):
     """고친 정의에서 시작해 쓰는 곳을 끝까지 거슬러 올라간다. 공개 이름을 만나도 멈추지 않는다
     (정답이 여러 단계의 공개 이름을 모두 담기 때문 — tornado: parse_multipart_form_data → parse_body_arguments → HTTPServer).
     강한 연결로만 닿은 곳(strong)과 약한 연결까지 닿은 곳(reached)을 따로 낸다.
     막힌 곳(쓰는 곳이 없는 비공개 정의)이 동적 호출이 있는 클래스·모듈 안이면, 그 동적 호출을 추정 연결로 잇는다.
-    max_fanout: 추정·문자열 연결이 이 수보다 많은 정의와 이어졌으면 따라가지 않는다(흔한 이름 잡음 제한)."""
+    max_fanout: 추정·문자열 연결이 이 수보다 많은 정의와 이어졌으면 따라가지 않는다. 기본 None = 끊지 않음(D-020 —
+    끊으면 판단 불가로도 남지 않아 누락이 된다). 비교 측정용으로만 남긴 값이다."""
     seeds = {s for s in seeds if s in idx.defs}
     al = aliases(idx)
     t = Trace()
@@ -1159,9 +1603,9 @@ def trace(idx, seeds, max_fanout=5):
             d = idx.defs[cur]
             steps = [(n, strong, lab) for n, strong, lab in _steps(idx, cur, seeds, max_fanout) if (strong or not only_strong) and n in idx.defs]
             if only_strong is None:              # clean: 우연일 수 있는 연결 빼기
-                steps = [x for x in steps if not (x[2].startswith(("추정(", "문자열이름(")) and not x[2].endswith("(1)"))]
+                steps = [x for x in steps if not (x[2].startswith(GUESS_LABELS) and not x[2].endswith("(1)"))]
             # 같은 곳으로 가는 연결이 여럿이면 더 확실한 것을 먼저 기록(경로 설명·우연 의심 판별이 정확해지게)
-            steps = [(n, lab) for n, strong, lab in sorted(steps, key=lambda x: (not x[1], x[2].startswith(("추정(", "문자열이름("))))]
+            steps = [(n, lab) for n, strong, lab in sorted(steps, key=lambda x: (not x[1], x[2].startswith(GUESS_LABELS)))]
             nexts = [n for n, _ in steps]
             # 막힌 곳: 비공개 정의인데 부르는 곳이 없다(메서드 → 자기 클래스 연결은 부르는 곳이 아니다 —
             # 클래스가 공개여도 사용자는 비공개 메서드를 직접 부르지 않는다)
@@ -1200,7 +1644,8 @@ def is_coincidental(t, q):
 
 
 def _dynamic_near(idx, q):
-    """막힌 정의와 같은 클래스·모듈에 있는 동적 호출 정의 — getattr(self, 변수)로 불릴 수 있다."""
+    """막힌 정의와 같은 클래스·모듈에 있는 동적 호출·이름 없는 호출 정의 — getattr(self, 변수)나 표·속성에서 꺼내
+    불릴 수 있다. 이것조차 보이지 않는 막힌 곳은 정적 분석의 한계로 남긴다(D-020)."""
     d = idx.defs[q]
     scope = d.parent or d.module
     return [x for x in idx.dynamic if x != q and (idx.defs[x].parent == scope or (not idx.defs[x].parent and idx.defs[x].module == d.module))]
@@ -1288,7 +1733,7 @@ def default_enabled(idx, t, seeds=None):
 def entry_points(idx, t):
     """추적 결과 → 사용자 코드 검사에 쓸 목록. 등급별(즉시 조치 / 판단 불가)로
     클래스 / 객체를 돌려주는 함수 / 함수·메서드 / 취약 메서드 이름(타입 모르는 객체의 같은 이름 메서드 호출 대조용)으로 나눈다."""
-    out = {}
+    out = {"unparsed": sorted(idx.unparsed)}   # 비어 있지 않으면 사용자 코드 검사에서 여유 있음 → 판단 불가(사유: 읽지 못한 파일)
     strong_pub = public_names(idx, t.strong)
     weak_pub = public_names(idx, t.reached) - strong_pub
     for grade, names in (("즉시 조치", strong_pub), ("판단 불가", weak_pub)):

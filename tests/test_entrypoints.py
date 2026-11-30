@@ -2,8 +2,8 @@
 
 import unittest
 
-from onlywhatmatters.entrypoints import (Index, aliases, changed_lines, entry_points, module_names, public_names,
-                                         select_files, trace)
+from onlywhatmatters.entrypoints import (Index, _installed_names, aliases, changed_lines, entry_points, is_skipped,
+                                         module_names, public_names, select_files, trace)
 
 CORE = '''\
 from . import util
@@ -101,6 +101,10 @@ def check(x):
     return isinstance(x, Parser)
 
 
+class Model:
+    inner: "Parser | None" = None
+
+
 def keeps_class():
     return [Parser]
 
@@ -126,12 +130,52 @@ class Real:
         return str(float(self))
 
 
+class Table:
+    def __getitem__(self, key):
+        return key
+
+    def __add__(self, other):
+        return self
+
+
+def lookup(t, k):
+    return t[k]
+
+
+def combine(a, b):
+    return a + b
+
+
+def literal_only(k):
+    return "%s" % k
+
+
 class Dispatch:
     def _handle_x(self):
         return 1
 
     def dispatch(self, name):
         return getattr(self, "_handle_" + name)()
+
+
+class Table2:
+    def _on_a(self):
+        return 1
+
+    def run(self, k):
+        return self._table[k]()
+
+
+class Cli:
+    def _serve(self):
+        return 1
+
+    def main(self, args):
+        return args.dispatch_function(args)
+
+
+def set_up(parser):
+    parser.set_defaults(dispatch_function=print)
 
 
 class Hooks:
@@ -290,7 +334,7 @@ def main():
 """
 
 FILES = {
-    "pyproject.toml": "",
+    "pyproject.toml": '[tool.setuptools.packages.find]\nwhere = ["src"]\ninclude = ["pkg*"]\n',
     "src/pkg/__init__.py": "from .core import Wrapper, public_api\nfrom .plugins import *\n",
     "src/pkg/core.py": CORE,
     "src/pkg/util.py": UTIL,
@@ -411,9 +455,14 @@ class EvidenceRules(unittest.TestCase):
         cls.idx = Index(FILES)
         cls.parse = trace(cls.idx, ["pkg.util.Parser.parse_thing"])
 
-    def test_annotation_and_isinstance_are_not_links(self):
-        self.assertNotIn("pkg.extra.takes", self.parse.reached)   # 타입 표시에만 나옴
+    def test_isinstance_is_not_a_link(self):
         self.assertNotIn("pkg.extra.check", self.parse.reached)   # isinstance의 클래스
+
+    def test_parameter_and_field_annotations_are_weak(self):
+        # FastAPI는 매개변수 타입 표시로, pydantic은 클래스 필드 타입 표시로 그 클래스의 검증 코드를 실행한다 → 판단 불가(D-020)
+        for q in ("pkg.extra.takes", "pkg.extra.Model"):
+            self.assertIn(q, self.parse.reached)
+            self.assertNotIn(q, self.parse.strong)
 
     def test_typed_parameter_is_strong(self):
         self.assertIn("pkg.extra.typed", self.parse.strong)       # p: Parser → p.parse_thing() 확정
@@ -431,6 +480,23 @@ class EvidenceRules(unittest.TestCase):
 
     def test_special_method(self):
         self.assertIn("pkg.extra.Real.pretty", trace(self.idx, ["pkg.extra.Real.__float__"]).strong)  # float(self)
+
+    def test_subscript_and_arithmetic(self):
+        # 타입 모르는 x[k]·a + b → 같은 이름의 특수 메서드 전부와 추정(약한 연결). 문자열 상수의 %는 잇지 않는다
+        t = trace(self.idx, ["pkg.extra.Table.__getitem__"])
+        self.assertIn("pkg.extra.lookup", t.reached)
+        self.assertNotIn("pkg.extra.lookup", t.strong)
+        t = trace(self.idx, ["pkg.extra.Table.__add__"])
+        self.assertIn("pkg.extra.combine", t.reached)
+        self.assertNotIn("pkg.extra.literal_only", t.reached)
+
+    def test_unnamed_call_near_dead_end_is_weak(self):
+        # 막힌 곳 근처의 이름 없는 호출(표에서 꺼내 부름, 속성에 담긴 함수 호출)은 판단 불가로 잇는다(D-020 절충안)
+        for seed, caller in (("pkg.extra.Table2._on_a", "pkg.extra.Table2.run"), ("pkg.extra.Cli._serve", "pkg.extra.Cli.main")):
+            t = trace(self.idx, [seed])
+            self.assertIn(caller, t.reached)
+            self.assertNotIn(caller, t.strong)
+            self.assertEqual(t.dead_ends, [])
 
     def test_dynamic_call_is_weak(self):
         t = trace(self.idx, ["pkg.extra.Dispatch._handle_x"])
@@ -551,6 +617,234 @@ class Inputs(unittest.TestCase):
         self.assertIn("core/src/airflow/a.py", kept)
         self.assertIn("sdk/src/airflow/sdk/b.py", kept)
         self.assertNotIn("providers/amazon/src/airflow/providers/amazon/c.py", kept)  # 따로 설치하는 패키지
+
+    def test_select_files_reads_setup_py_and_cfg(self):
+        # pyproject에 의존성이 없어도 setup.py(실행하지 않고 ast로)·setup.cfg에서 읽어 같은 저장소 배포를 따라간다
+        files = {
+            "pyproject.toml": '[project]\nname = "main"\ndependencies = ["helper-lib"]\n',
+            "main/m.py": "",
+            "helper/setup.py": 'REQ = ["base-lib>=1"]\nsetup(name="helper-lib", install_requires=REQ)\n',
+            "helper/helper/h.py": "",
+            "base/setup.cfg": "[metadata]\nname = base-lib\n[options]\ninstall_requires =\n",
+            "base/base/b.py": "",
+            "other/setup.py": 'setup(name="other-lib")\n',
+            "other/other/o.py": "",
+        }
+        kept = select_files(files, "main")
+        self.assertIn("helper/helper/h.py", kept)
+        self.assertIn("base/base/b.py", kept)
+        self.assertNotIn("other/other/o.py", kept)
+
+    def test_unknown_dependencies_keep_everything(self):
+        files = {
+            "pyproject.toml": '[project]\nname = "main"\ndependencies = ["helper-lib"]\n',
+            "main/m.py": "",
+            "helper/setup.py": 'setup(name="helper-lib", install_requires=read_reqs())\n',
+            "other/setup.py": 'setup(name="other-lib")\n',
+            "other/other/o.py": "",
+        }
+        self.assertIn("other/other/o.py", select_files(files, "main"))   # 의존성을 모르면 넓게 본다
+
+    DEV_FILES = {
+        "pkg/__init__.py": "",
+        "pkg/tests/__init__.py": "",
+        "pkg/tests/helpers.py": "def h():\n    return 1\n",
+        "pkg/tests/test_x.py": "def test_x():\n    return 1\n",
+        "pkg/examples/demo.py": "def demo():\n    return 1\n",
+        "tests/test_a.py": "def test_a():\n    return 1\n",
+        "docs/conf.py": "def setup(app):\n    return 1\n",
+        "scripts/run.py": "def run():\n    return 1\n",
+        "conftest.py": "def fixture():\n    return 1\n",
+        "test_issue.py": "def check():\n    return 1\n",
+    }
+
+    def _indexed(self, config):
+        idx = Index({**config, **self.DEV_FILES})
+        return {q.split(".")[0] + "." + q.split(".")[1] if q.startswith("pkg.") else q.split(".")[0] for q in idx.defs}
+
+    def test_dev_dirs_inside_package_are_read(self):
+        # 패키지 안의 tests·examples는 import될 수 있다 → 시험 함수 파일까지 전부 읽는다(D-022)
+        got = self._indexed({"pyproject.toml": '[tool.setuptools]\npackages = ["pkg"]\n'})
+        self.assertTrue({"pkg.tests", "pkg.examples"} <= got)
+        self.assertFalse({"tests", "docs", "scripts", "conftest", "test_issue"} & got)   # 설정이 설치 대상으로 적지 않은 배포 폴더 바로 아래
+
+    def test_dev_dirs_are_read_when_config_is_unclear(self):
+        unclear = [
+            {"pyproject.toml": ""},                                                     # 자동 탐색
+            {"setup.py": "from setuptools import setup, find_packages\nsetup(packages=find_packages())\n"},
+            {"pyproject.toml": '[tool.setuptools]\npackages = ["pkg"]\n', "hatch_build.py": ""},  # 빌드 훅
+            {"pyproject.toml": '[build-system]\nbuild-backend = "flit_core.buildapi"\n'},           # 모르는 빌드 도구
+        ]
+        for config in unclear:
+            self.assertTrue({"tests", "docs", "scripts", "conftest"} <= self._indexed(config), config)
+
+    def test_dev_dir_listed_as_package_is_read(self):
+        got = self._indexed({"setup.py": 'setup(packages=["pkg", "scripts"], py_modules=["conftest"])\n'})
+        self.assertTrue({"scripts", "conftest"} <= got)
+        self.assertFalse({"tests", "docs"} & got)
+
+    def test_installed_names_patterns(self):
+        cases = {
+            '[tool.setuptools.packages.find]\nwhere = ["src"]\ninclude = ["pkg*"]\n': ["pkg*"],
+            '[tool.hatch.build.targets.wheel]\npackages = ["src/pkg"]\n': ["pkg"],
+            '[tool.poetry]\npackages = [{include = "pkg", from = "src"}]\n': ["pkg"],
+            '[tool.setuptools.packages.find]\nwhere = ["lib"]\ninclude = ["pkg*"]\n': None,
+            '[tool.setuptools]\npackage-dir = {"pkg" = "lib"}\npackages = ["pkg"]\n': None,
+        }
+        for toml, want in cases.items():
+            self.assertEqual(_installed_names({"pyproject.toml": toml}, ""), want, toml)
+
+    def test_seed_filter_still_skips_tests(self):
+        # 수정 커밋이 함께 고친 시험 코드는 취약점 본체가 아니다 — 시작점을 고를 때는 여전히 뺀다
+        self.assertTrue(is_skipped("pkg/tests/helpers.py"))
+        self.assertTrue(is_skipped("pkg/test_x.py"))
+        self.assertFalse(is_skipped("pkg/core.py"))
+
+    def test_unparsed_files_are_recorded(self):
+        idx = Index({"pyproject.toml": "", "pkg/__init__.py": "", "pkg/old.py": 'print "py2"\n'})
+        self.assertEqual(idx.unparsed, ["pkg/old.py"])
+
+
+TYPECHECK = """\
+import abc
+from typing import Protocol, runtime_checkable
+
+
+def vuln():
+    return 1
+
+
+class Hooked(abc.ABC):
+    @classmethod
+    def __subclasshook__(cls, C):
+        return vuln()
+
+
+def checks_hooked(x):
+    return isinstance(x, Hooked)
+
+
+@runtime_checkable
+class Runner(Protocol):
+    def run(self): ...
+
+
+class Impl:
+    @property
+    def run(self):
+        return vuln()
+
+
+def checks_runner(x):
+    return isinstance(x, Runner)
+
+
+def allowed_types():
+    vuln()
+    return (int,)
+
+
+def checks_call(x):
+    return isinstance(x, allowed_types())
+
+
+def catches():
+    try:
+        pass
+    except Hooked:
+        pass
+"""
+
+
+class TypeCheckRules(unittest.TestCase):
+    """종류 검사(isinstance)가 몰래 실행하는 코드는 약한 연결로 잇는다(D-022)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.r = trace(Index({"pyproject.toml": "", "pkg/__init__.py": "", "pkg/m.py": TYPECHECK}), ["pkg.m.vuln"])
+
+    def test_subclasshook_runs_on_isinstance(self):
+        self.assertIn("pkg.m.checks_hooked", self.r.reached)
+        self.assertNotIn("pkg.m.checks_hooked", self.r.strong)
+
+    def test_protocol_check_reads_members_on_old_python(self):
+        # 파이썬 3.11 이하는 Protocol 검사에서 hasattr(x, "run")으로 property를 실행한다
+        self.assertIn("pkg.m.checks_runner", self.r.reached)
+        self.assertNotIn("pkg.m.checks_runner", self.r.strong)
+
+    def test_expression_in_second_argument_runs(self):
+        self.assertIn("pkg.m.checks_call", self.r.strong)
+
+    def test_except_clause_is_not_a_link(self):
+        # except는 메타클래스·__subclasshook__를 거치지 않는다(CPython PyType_IsSubtype)
+        self.assertNotIn("pkg.m.catches", self.r.reached)
+
+
+GETATTR = """\
+def vuln():
+    return 1
+
+
+class Proxy:
+    def __getattr__(self, name):
+        return vuln()
+
+
+class Watched:
+    def __getattribute__(self, name):
+        return vuln()
+
+    def size(self):
+        return 1
+
+
+def reads_unknown(x):
+    return x.anything
+
+
+def reads_by_name(x):
+    return getattr(x, "anything")
+
+
+class Holder:
+    def __init__(self):
+        self.p = Proxy()
+
+    def known_missing(self):
+        return self.p.anything
+
+
+def known_watched(w: Watched):
+    return w.size()
+
+
+def plain():
+    return 1
+"""
+
+
+class GetattrRules(unittest.TestCase):
+    """없는 속성을 읽으면 __getattr__, 속성을 읽을 때마다 __getattribute__가 실행된다(D-023)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.r = trace(Index({"pyproject.toml": "", "pkg/__init__.py": "", "pkg/m.py": GETATTR}), ["pkg.m.vuln"])
+
+    def test_unknown_object_attribute_is_weak(self):
+        for q in ("pkg.m.reads_unknown", "pkg.m.reads_by_name"):
+            self.assertIn(q, self.r.reached, q)
+            self.assertNotIn(q, self.r.strong, q)
+
+    def test_known_class_missing_attribute_is_weak(self):
+        # 인스턴스 속성일 수도 있어 확정이 아니다
+        self.assertIn("pkg.m.Holder.known_missing", self.r.reached)
+        self.assertNotIn("pkg.m.Holder.known_missing", self.r.strong)
+
+    def test_getattribute_on_known_class_is_strong(self):
+        self.assertIn("pkg.m.known_watched", self.r.strong)
+
+    def test_no_attribute_no_link(self):
+        self.assertNotIn("pkg.m.plain", self.r.reached)
 
 
 if __name__ == "__main__":
