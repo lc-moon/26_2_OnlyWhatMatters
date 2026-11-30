@@ -30,6 +30,7 @@ import ast
 import configparser
 import fnmatch
 import re
+import string
 import tomllib
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -45,7 +46,7 @@ KNOWN_BACKENDS = ("setuptools", "hatchling", "poetry")
 # 배포 단위 폴더를 알려주는 파일. 모노레포(langgraph·airflow)에서 모듈 경로의 시작점을 정할 때 쓴다
 DIST_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg")
 # 생성자 — 이 메서드가 취약하면 클래스로 객체를 만드는 곳이 곧 호출하는 곳이다
-CONSTRUCTORS = {"__init__", "__new__", "__post_init__", "__init_subclass__"}
+CONSTRUCTORS = {"__init__", "__new__", "__post_init__", "__del__"}   # __del__: 만든 객체가 사라질 때 반드시 실행
 # 특수 메서드 대응표 — 이름으로 불리지 않고 파이썬 문법이 대신 부르는 메서드
 BUILTIN_DUNDER = {"float": "__float__", "int": "__int__", "str": "__str__", "repr": "__repr__", "bool": "__bool__",
                   "len": "__len__", "iter": "__iter__", "next": "__next__", "hash": "__hash__", "bytes": "__bytes__",
@@ -60,6 +61,18 @@ BINOP_DUNDER = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.MatMult: "m
 UNARY_DUNDER = {ast.USub: "__neg__", ast.UAdd: "__pos__", ast.Invert: "__invert__"}
 # x[k] 읽기·쓰기·지우기
 SUBSCRIPT_DUNDER = {ast.Load: "__getitem__", ast.Store: "__setitem__", ast.Del: "__delitem__"}
+# 인자를 끝까지 꺼내 쓰는(반복하는) 내장 함수 → 인자의 __iter__·__next__
+ITER_FUNCS = {"list", "tuple", "set", "frozenset", "dict", "sorted", "sum", "min", "max", "any", "all",
+              "enumerate", "zip", "map", "filter"}
+ITER_DOTTED = {"functools.reduce", "heapq.heapify", "heapq.nlargest", "heapq.nsmallest", "heapq.merge",
+               "collections.Counter", "collections.deque", "collections.OrderedDict", "statistics.mean",
+               "statistics.median", "math.prod", "math.fsum", "bytes", "bytearray"}
+# 로그 함수는 나중에 "%s" 형식으로 인자의 __str__·__repr__을 부른다(logger.info("%s", obj))
+LOG_METHODS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "log"}
+# 경로를 받는 함수 → 인자의 __fspath__(os.PathLike)
+FSPATH_FUNCS = {"open", "io.open", "os.fspath", "os.open", "os.stat", "os.listdir", "os.remove", "os.unlink",
+                "os.makedirs", "os.mkdir", "Path", "pathlib.Path", "PurePath", "pathlib.PurePath", "shutil.copy",
+                "shutil.copyfile", "shutil.rmtree", "shutil.move"}
 # 11/26 추가 규칙의 스위치. 규칙을 하나 넣을 때마다 정답 재현율이 유지되는지 측정으로 확인하고,
 # 떨어뜨리는 규칙은 끈다(D-016). 측정 스크립트의 --off로 하나씩 끄고 비교할 수 있다
 FEATURES = {
@@ -74,6 +87,10 @@ FEATURES = {
     "types": True,             # 타입 추론 강화(a or b, 타입 표시된 매개변수 → self 속성, 클래스 본문 기본값, 모듈 목록 반복)
     "class_alias": True,       # 클래스 별칭(MemorySaver = InMemorySaver)은 같은 클래스로 본다
     "local_returns": True,     # 지역 변수가 담은 객체를 돌려주는 함수도 객체반환함수(airflow @dag의 with DAG(...) as dag_obj)
+    # 값으로 흘러간 함수를 어디의 동적 호출과 잇나(1·2단계 비교용): neighborhood = 값이 오간 모듈과 그 모듈을 import하는 모듈,
+    # package = 같은 최상위 패키지 전체
+    "dyn_stored_scope": "neighborhood",
+    "dyn_near_all": False,     # True면 같은 모듈·클래스의 모든 동적 호출을 모든 정의에 잇는다(비교용)
 }
 # 속성 값을 바꾸는 메서드 — self.x.append(...)는 self.x에 "쓰기"로 본다(데이터 흐름 추정)
 MUTATORS = {"append", "extend", "insert", "add", "update", "setdefault", "__setitem__", "appendleft", "put"}
@@ -428,8 +445,9 @@ class Edge:
     fanout: int = 1    # 추정 연결이 같은 이름의 정의 몇 개와 이어졌나(클수록 잡음)
 
     def strong(self, target_kind):
-        """강한 연결인가: 확정 호출, 또는 함수·메서드를 값으로 넘기는 등록. 클래스를 값으로 넘기는 것은 약하다."""
-        return self.kind == "resolved" and (self.how == "call" or target_kind in ("function", "method", "variable"))
+        """강한 연결인가: 확정 호출, import(모듈 최상위 코드를 실행), 또는 함수·메서드를 값으로 넘기는 등록.
+        클래스를 값으로 넘기는 것은 약하다."""
+        return self.kind == "resolved" and (self.how in ("call", "import") or target_kind in ("function", "method", "variable"))
 
 
 def _is_overload(fn):
@@ -437,9 +455,20 @@ def _is_overload(fn):
     return any((_dotted(x) or "").rsplit(".", 1)[-1] == "overload" for x in fn.decorator_list)
 
 
+def _is_main_guard(s):
+    """if __name__ == "__main__": — 파일을 스크립트로 직접 실행할 때만 돌고 import할 때는 돌지 않는다."""
+    t = getattr(s, "test", None)
+    return (isinstance(s, ast.If) and isinstance(t, ast.Compare) and isinstance(t.left, ast.Name) and t.left.id == "__name__"
+            and len(t.comparators) == 1 and isinstance(t.comparators[0], ast.Constant) and t.comparators[0].value == "__main__")
+
+
 def _toplevel(stmts):
-    """모듈 최상위 문장. if·try·with 안에 든 import·정의도 최상위로 본다(try: import X except: ...)."""
+    """모듈 최상위 문장. if·try·with 안에 든 import·정의도 최상위로 본다(try: import X except: ...).
+    if __name__ == "__main__": 블록은 import 때 실행되지 않으므로 뺀다(litellm proxy_cli의 run_server() — 신뢰성 검토 1·2단계)."""
     for s in stmts:
+        if _is_main_guard(s):
+            yield from _toplevel(s.orelse)
+            continue
         if isinstance(s, (ast.If, ast.Try, ast.With)) or type(s).__name__ == "TryStar":
             yield from _toplevel(s.body)
             yield from _toplevel(getattr(s, "orelse", []))
@@ -519,6 +548,17 @@ def _annotation_target(node):
     return _dotted(node)
 
 
+def _target_names(t):
+    """대입 대상 → 새로 묶이는 이름. a·(a, b)·*a만 이름이고, obj.attr·obj[k]는 이름을 새로 만들지 않는다."""
+    if isinstance(t, ast.Name):
+        return [t.id]
+    if isinstance(t, (ast.Tuple, ast.List)):
+        return [n for e in t.elts for n in _target_names(e)]
+    if isinstance(t, ast.Starred):
+        return _target_names(t.value)
+    return []
+
+
 def _is_dynamic(fn):
     """함수 안에 코드가 따라갈 수 없는 동적 호출이 있나: getattr(x, 변수)·setattr·eval·exec·
     import_module(변수)·__import__(변수)."""
@@ -536,14 +576,36 @@ def _is_dynamic(fn):
     return False
 
 
+def _name_lookup_call(fn):
+    """이름 공간에서 이름으로 꺼내 부르는 호출: globals()[이름](), locals()[…](), vars(모듈)[…]().
+    (getattr(x, 변수)·eval·exec는 _is_dynamic이 본다.) 같은 모듈의 어떤 정의든 부를 수 있다."""
+    for c in ast.walk(fn):
+        if not isinstance(c, ast.Call):
+            continue
+        if (isinstance(c.func, ast.Subscript) and isinstance(c.func.value, ast.Call)
+                and isinstance(c.func.value.func, ast.Name) and c.func.value.func.id in ("globals", "locals", "vars")):
+            return True
+        name = (_dotted(c.func) or "").split(".")[-1]
+        # getattr(self, 이름)·getattr(cls, 이름)은 같은 클래스의 메서드를 이름으로 찾는다. getattr(아무 객체, 이름)은 아니다
+        if (name == "getattr" and len(c.args) > 1 and not isinstance(c.args[1], ast.Constant)
+                and isinstance(c.args[0], ast.Name) and c.args[0].id in ("self", "cls")):
+            return True
+        if name in ("eval", "exec") and c.args and not isinstance(c.args[0], ast.Constant):
+            return True
+    return False
+
+
 def _unnamed_call(fn, stored_attrs, defined):
     """함수 안에 이름 없는 호출이 있나 — 무엇을 부르는지 이름으로 정해지지 않아 막힌 곳과 이어질 수 있는 호출(D-020 절충안).
     - 표에서 꺼내 부름: handlers[k](), self._handlers[k]()
     - 변수·매개변수에 담긴 함수를 부름: fn = table.get(k); fn(), def run(callback): callback()
     - 속성에 담긴 함수를 부름: args.dispatch_function(args) — 그 이름의 정의가 패키지에 없고,
       어딘가에서 함수를 그 이름의 속성·키워드로 넣는다(set_defaults(dispatch_function=f), obj.cb = f)"""
-    a = fn.args
-    local = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs} | {x.arg for x in (a.vararg, a.kwarg) if x}
+    local = set()
+    for f in ast.walk(fn):                       # 중첩 함수(데코레이터 안의 wrapper)의 매개변수도 지역 이름
+        if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            a = f.args
+            local |= {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs} | {x.arg for x in (a.vararg, a.kwarg) if x}
     local |= {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
     local -= {"self", "cls"}
     for c in ast.walk(fn):
@@ -595,7 +657,18 @@ class Index:
         self.dunder_users = defaultdict(set)
         self.trees = {}
         self.stub_returns = {}                  # .pyi에 적힌 반환 타입(정의 qname → 타입 경로)
-        self.unparsed = []                      # 문법 오류로 읽지 못한 모듈 파일 — 그 안의 경로를 놓쳤을 수 있다
+        self.unparsed = []                      # 문법 오류로 읽지 못한(또는 분석이 멈춘) 모듈 파일 — 그 안의 경로를 놓쳤을 수 있다
+        # 파일 → [(시작 줄, 끝 줄, 정의 qname)]. 같은 이름의 두 번째 정의(if/else·setter·singledispatch `_`)와 데코레이터 줄까지
+        # 담는다 — 고친 줄이 어디에 있든 시작점을 잃지 않게(신뢰성 검토 §2-3 5번)
+        self.ranges = defaultdict(list)
+        self.toplevel = defaultdict(list)       # 파일 → [(시작 줄, 끝 줄)] 정의·import·대입이 아닌 최상위 실행문(import 때 실행)
+        self.import_alts = defaultdict(lambda: defaultdict(list))   # try/except ImportError 대체 import의 다른 후보
+        self.metaclass_of = {}                  # 클래스 → 메타클래스 qname(class T(metaclass=M), with_metaclass(M, …))
+        self.stored = set()                     # 데코레이터에 넘겨진 함수(감싼 객체에 담겨 나중에 불린다)
+        # 함수를 값으로 넘긴 곳 → 그 값을 받은 패키지 안 함수의 모듈(register("upload", f)이면 register가 있는 모듈).
+        # 표에서 꺼내 부르는 동적 호출은 이 모듈들에서만 찾는다 — 패키지 전체로 넓히면 콜백마다 판단 불가가 연쇄로 퍼진다
+        self.stored_into = defaultdict(set)
+        self.dynamic_names = set()              # 이름으로 찾는 동적 호출(globals()[이름], getattr(self, 이름)) — 같은 모듈·클래스 전체
         roots = dist_roots(all_paths or list(files))
         installed = {r: _installed_names(files, r) for r in roots}
         paths = [p for p in files if p.endswith((".py", ".pyi")) and not _not_installed(p, roots, installed)]
@@ -604,7 +677,7 @@ class Index:
         for path, mod in names.items():
             try:
                 tree = ast.parse(files[path])
-            except (SyntaxError, ValueError):
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
                 # 파이썬 2 문법·템플릿 등. 건너뛰되 기록한다 — 이 패키지는 "여유 있음"을 내지 않고 판단 불가로 올린다(D-020)
                 self.unparsed.append(path)
                 continue
@@ -626,6 +699,7 @@ class Index:
         self._module_refs()
         for mod in self.trees:
             self._scan_module(mod)
+        self.unparsed = sorted(set(self.unparsed))
         for v, c in self.alias_of.items():
             # 별칭을 쓰는 곳은 곧 클래스를 쓰는 곳이다 — 클래스 쪽 규칙(객체 생성·등록 등)을 그대로 적용받게 옮겨 붙인다
             self.uses[c].extend(self.uses.get(v, []))
@@ -635,33 +709,59 @@ class Index:
         if d.qname not in self.defs:
             self.defs[d.qname] = d
             self.by_short[d.qname.rsplit(".", 1)[-1]].append(d.qname)
-            if d.kind in ("function", "class", "variable"):
+            if d.kind in ("function", "class", "variable") and not d.parent:
                 self.members[d.module].append(d.qname)
 
     def _collect(self, mod, path, tree, is_pkg):
         self._add(Def(mod, "module", mod, path, 1, 10**9, node=tree))
+        ranges = self.ranges[path]
+        start = lambda n: min([x.lineno for x in getattr(n, "decorator_list", [])] + [n.lineno])
         for s in _toplevel(tree.body):
             if isinstance(s, (ast.Import, ast.ImportFrom)):
                 t = _import_targets(s, mod, is_pkg)
                 self.stars[mod] += t.pop("*", [])
                 for k, v in t.items():
+                    if k in self.imports[mod] and self.imports[mod][k] != v:
+                        self.import_alts[mod][k].append(v)   # try: from ._speedups import x / except: from ._native import x
                     self.imports[mod].setdefault(k, v)
             elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                ranges.append((start(s), s.end_lineno, f"{mod}.{s.name}"))
                 if _is_overload(s):
                     continue                    # 같은 이름의 실제 정의를 써야 한다(먼저 나온 이름을 정의로 삼으므로)
-                self._add(Def(f"{mod}.{s.name}", "function", mod, path, s.lineno, s.end_lineno, node=s))
+                self._add(Def(f"{mod}.{s.name}", "function", mod, path, start(s), s.end_lineno, node=s))
             elif isinstance(s, ast.ClassDef):
-                cq = f"{mod}.{s.name}"
-                self._add(Def(cq, "class", mod, path, s.lineno, s.end_lineno, node=s))
-                for b in s.body:
-                    if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _is_overload(b):
-                        self._add(Def(f"{cq}.{b.name}", "method", mod, path, b.lineno, b.end_lineno, parent=cq, node=b))
+                self._collect_class(mod, path, s, None, start)
             elif isinstance(s, (ast.Assign, ast.AnnAssign)):
                 targets = s.targets if isinstance(s, ast.Assign) else [s.target]
-                for t in targets:
-                    for n in ast.walk(t):
-                        if isinstance(n, ast.Name):
-                            self._add(Def(f"{mod}.{n.id}", "variable", mod, path, s.lineno, s.end_lineno, node=s))
+                names = [n for t in targets for n in _target_names(t)]
+                for n in names:
+                    ranges.append((s.lineno, s.end_lineno, f"{mod}.{n}"))
+                    self._add(Def(f"{mod}.{n}", "variable", mod, path, s.lineno, s.end_lineno, node=s))
+                if not names:
+                    self.toplevel[path].append((s.lineno, s.end_lineno))   # mailer.send = f, os.environ[k] = v — 실행문
+            elif not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)):
+                self.toplevel[path].append((s.lineno, s.end_lineno))   # app.add_url_rule(...)·_init() — import 때 실행
+
+    def _collect_class(self, mod, path, s, owner, start):
+        """클래스와 그 메서드·클래스 속성·중첩 클래스(Outer.Inner)를 정의로 둔다."""
+        ranges = self.ranges[path]
+        cq = f"{owner or mod}.{s.name}"
+        ranges.append((start(s), s.end_lineno, cq))
+        self._add(Def(cq, "class", mod, path, start(s), s.end_lineno, parent=owner or "", node=s))
+        for b in s.body:
+            if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                ranges.append((start(b), b.end_lineno, f"{cq}.{b.name}"))
+                if not _is_overload(b):
+                    self._add(Def(f"{cq}.{b.name}", "method", mod, path, start(b), b.end_lineno, parent=cq, node=b))
+            elif isinstance(b, ast.ClassDef):
+                self._collect_class(mod, path, b, cq, start)
+            elif isinstance(b, (ast.Assign, ast.AnnAssign)):
+                # 클래스 속성도 정의로 둔다 — 고친 줄이 클래스 속성이면 클래스 전체가 아니라 그 속성이 시작점이 되고,
+                # cls.schemes·self.schemes처럼 읽는 곳을 잇는다
+                for t in (b.targets if isinstance(b, ast.Assign) else [b.target]):
+                    for n in _target_names(t):
+                        ranges.append((b.lineno, b.end_lineno, f"{cq}.{n}"))
+                        self._add(Def(f"{cq}.{n}", "variable", mod, path, b.lineno, b.end_lineno, parent=cq, node=b))
 
     def _collect_stub(self, mod, tree):
         """.pyi 타입 스텁의 반환 타입을 모은다(소스에 타입 표시가 없을 때 보충)."""
@@ -711,6 +811,15 @@ class Index:
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not fn.args.args:
             return
         param = fn.args.args[0].arg
+        # `return getattr(_impl, name)` — 비공개 모듈의 모든 이름을 이 모듈 이름으로 내보낸다(별표 import와 같음)
+        for c in ast.walk(fn):
+            if (isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "getattr" and len(c.args) > 1
+                    and isinstance(c.args[1], ast.Name) and c.args[1].id == param):
+                src = _dotted(c.args[0])
+                full = self.imports[mod].get(src.split(".")[0]) if src else None
+                full = f"{full}.{src.split('.', 1)[1]}" if full and "." in src else full
+                if full in self.trees and full not in self.stars[mod]:
+                    self.stars[mod].append(full)
         for node in ast.walk(fn):
             if not isinstance(node, ast.If):
                 continue
@@ -718,6 +827,11 @@ class Index:
             if not keys:
                 continue
             body = ast.Module(body=node.body, type_ignores=[])
+            # `if name == "X": from ._impl import X` — 분기 안의 from import
+            for imp in [n for n in ast.walk(body) if isinstance(n, ast.ImportFrom)]:
+                for k, v in _import_targets(imp, mod, is_pkg).items():
+                    if k in keys:
+                        self.imports[mod].setdefault(k, v)
             src = next((c.args[0].value for c in ast.walk(body) if isinstance(c, ast.Call)
                         and (_dotted(c.func) or "").endswith("import_module") and c.args
                         and isinstance(c.args[0], ast.Constant) and isinstance(c.args[0].value, str)), None)
@@ -741,28 +855,79 @@ class Index:
                         self.imports[mod].setdefault(name, f"{src}.{name}")
 
     def _exported(self, mod):
+        """별표 import로 내보내는 이름. `__all__ = [...]`에 `__all__ += [...]`·`.extend([...])`·`.append("x")`를 모두 더한다.
+        __all__을 글자 그대로 읽지 못하면 밑줄 없는 이름 전부(모르면 넓게)."""
         tree = self.trees[mod][1]
-        for s in tree.body:
-            if isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in s.targets):
-                try:
-                    return [x for x in ast.literal_eval(s.value) if isinstance(x, str)]
-                except ValueError:
-                    break
+        names, found, unreadable = [], False, False
+
+        def lit(v):
+            try:
+                x = ast.literal_eval(v)
+            except ValueError:
+                return None
+            return [x] if isinstance(x, str) else [y for y in x if isinstance(y, str)] if isinstance(x, (list, tuple)) else None
+
+        for s in _toplevel(tree.body):
+            is_all = lambda t: isinstance(t, ast.Name) and t.id == "__all__"
+            got = None
+            if isinstance(s, ast.Assign) and any(is_all(t) for t in s.targets):
+                names, got = [], lit(s.value)
+            elif isinstance(s, ast.AugAssign) and is_all(s.target):
+                got = lit(s.value)
+            elif (isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute)
+                  and is_all(s.value.func.value) and s.value.func.attr in ("extend", "append") and s.value.args):
+                got = lit(s.value.args[0])
+            else:
+                continue
+            found = True
+            if got is None:
+                unreadable = True
+            else:
+                names += got
+        if found and not unreadable:
+            return names
         own = [q.rsplit(".", 1)[-1] for q in self.members.get(mod, [])]
-        return [n for n in own + list(self.imports.get(mod, {})) if not n.startswith("_")]
+        return [n for n in own + list(self.imports.get(mod, {})) + names if not n.startswith("_")]
 
     def _resolve_bases(self, mod, tree):
+        def as_class(node):
+            dotted = _dotted(node)
+            q = self._resolve_in_scope(mod, dotted) if dotted else None
+            d = self.defs.get(q)
+            if d and d.kind == "variable" and not d.parent and isinstance(getattr(d.node, "value", None), (ast.Name, ast.Attribute)):
+                q = self._resolve_in_scope(d.module, _dotted(d.node.value))   # Base = _RealBase 같은 별칭 변수
+                d = self.defs.get(q)
+            return q if d and d.kind == "class" else None
+
         for s in _toplevel(tree.body):
             if isinstance(s, ast.ClassDef):
                 cq = f"{mod}.{s.name}"
+                bases = []
                 for b in s.bases:
                     if isinstance(b, ast.Subscript):
                         b = b.value                     # BaseCheckpointSaver[str] → BaseCheckpointSaver
-                    dotted = _dotted(b)
-                    q = self._resolve_in_scope(mod, dotted) if dotted else None
-                    if q and self.defs[q].kind == "class":
+                    if isinstance(b, ast.Call) and (_dotted(b.func) or "").rsplit(".", 1)[-1] == "with_metaclass" and b.args:
+                        m = as_class(b.args[0])         # six.with_metaclass(Meta, Base) — 첫 인자가 메타클래스, 나머지가 부모
+                        if m:
+                            self.metaclass_of[cq] = m
+                        bases += b.args[1:]
+                    else:
+                        bases.append(b)
+                for b in bases:
+                    q = as_class(b)
+                    if q:
                         self.bases[cq].append(q)
                         self.subclasses[q].add(cq)
+                for k in s.keywords:
+                    if k.arg == "metaclass":
+                        m = as_class(k.value)
+                        if m:
+                            self.metaclass_of[cq] = m
+                for dec in s.decorator_list:            # @six.add_metaclass(Meta)
+                    if isinstance(dec, ast.Call) and (_dotted(dec.func) or "").endswith("add_metaclass") and dec.args:
+                        m = as_class(dec.args[0])
+                        if m:
+                            self.metaclass_of[cq] = m
 
     # ── 2. 타입 추론(가벼운) ──────────────────────────────
     def _class_of(self, mod, expr, local_imports=None):
@@ -779,7 +944,8 @@ class Index:
         if not FEATURES["class_alias"]:
             return
         for d in list(self.defs.values()):
-            if d.kind == "variable" and isinstance(d.node, ast.Assign) and isinstance(d.node.value, (ast.Name, ast.Attribute)):
+            if (d.kind == "variable" and not d.parent and isinstance(d.node, ast.Assign)
+                    and isinstance(d.node.value, (ast.Name, ast.Attribute))):
                 dotted = _dotted(d.node.value)
                 q = self._resolve_in_scope(d.module, dotted) if dotted else None
                 if q and q != d.qname and self.defs[q].kind == "class":
@@ -849,6 +1015,18 @@ class Index:
                     self.returns[d.qname].add(c)
             if _is_dynamic(d.node) or _unnamed_call(d.node, stored, defined):
                 self.dynamic.add(d.qname)
+            if _name_lookup_call(d.node):
+                self.dynamic_names.add(d.qname)
+        # 모듈 최상위의 동적 호출(globals()[이름](), 표에서 꺼내 부름)도 같은 모듈의 정의를 부를 수 있다
+        empty = ast.arguments(posonlyargs=[], args=[], vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[])
+        for mod, (path, tree, is_pkg) in self.trees.items():
+            body = [s for s in _toplevel(tree.body) if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                                                                         ast.Import, ast.ImportFrom))]
+            fake = ast.FunctionDef(name="<module>", args=empty, body=body or [ast.Pass()], decorator_list=[], returns=None)
+            if body and (_is_dynamic(fake) or _unnamed_call(fake, stored, defined)):
+                self.dynamic.add(mod)
+            if body and _name_lookup_call(fake):
+                self.dynamic_names.add(mod)
         if FEATURES["types"]:
             for d in [d for d in self.defs.values() if d.kind == "class"]:
                 probe = Def(d.qname + ".__body__", "method", d.module, d.path, 0, 0, parent=d.qname, node=d.node)
@@ -978,10 +1156,27 @@ class Index:
             if c in seen:
                 continue
             seen.add(c)
-            if f"{c}.{name}" in self.defs:
-                return f"{c}.{name}"
+            own = self.defs.get(f"{c}.{name}")
+            if own and own.kind != "variable":
+                return own.qname
             if name in self.attr_types.get(c, {}):
-                return self.attr_types[c][name]
+                return self.attr_types[c][name]       # 클래스 속성의 클래스를 알면 그 클래스로 이어 간다(속성 정의는 _chain이 따로 잇는다)
+            if own:
+                return own.qname
+            q.extend(self.bases.get(c, []))
+        return None
+
+    def lookup_var(self, cls, name):
+        """클래스(와 부모)의 클래스 속성 정의(cls.schemes)."""
+        seen, q = set(), deque([cls])
+        while q:
+            c = q.popleft()
+            if c in seen:
+                continue
+            seen.add(c)
+            own = self.defs.get(f"{c}.{name}")
+            if own and own.kind == "variable":
+                return own.qname
             q.extend(self.bases.get(c, []))
         return None
 
@@ -998,7 +1193,13 @@ class Index:
             base = self.imports[mod][head]
         else:
             return None
-        return self.resolve(f"{base}.{rest}" if rest else base)
+        q = self.resolve(f"{base}.{rest}" if rest else base)
+        if q is None and not (local_imports and head in local_imports):
+            for alt in self.import_alts.get(mod, {}).get(head, ()):   # 앞쪽 import(C 확장 등)를 못 풀면 대체 import로
+                q = self.resolve(f"{alt}.{rest}" if rest else alt)
+                if q:
+                    break
+        return q
 
     # ── 4. 참조 모으기 ───────────────────────────────────
     def protocol_members(self, q):
@@ -1060,38 +1261,130 @@ class Index:
         문법이 부르는 특수 메서드(x[k] 등)는 dunder_users로 따로 모은다(_RefVisitor._dunder)."""
         if name.startswith("__") and name.endswith("__"):
             return                              # x.__init__ 같은 직접 언급은 모든 클래스에 있어 잇지 않는다
-        cands = [q for q in self.by_short.get(name, []) if self.defs[q].kind in ("function", "method", "class")
-                 and self._evidence(user, q)]
+        # 클래스 속성(obj.schemes)도 같은 이름이면 추정으로 잇는다 — 클래스 속성을 고친 수정에서 읽는 곳을 놓치지 않게
+        cands = [q for q in self.by_short.get(name, []) if (self.defs[q].kind in ("function", "method", "class")
+                 or self.defs[q].kind == "variable" and self.defs[q].parent) and self._evidence(user, q)]
         for q in cands:
             self._link(q, user, "guess", how, len(cands))
 
+    def _import_edges(self, stmt, mod, user):
+        """import 문 → 그 문장이 실행하는 모듈들(가져오는 모듈과 그 상위 패키지의 __init__)을 user가 쓰는 것으로 잇는다.
+        import는 그 모듈의 최상위 코드를 실행한다 — 최상위 코드가 취약 함수를 부르면 import만 해도 실행된다(신뢰성 검토 §2-3 3번)."""
+        for target in _import_targets(stmt, mod, self.trees[mod][2]).values():
+            for t in (target if isinstance(target, list) else [target]):
+                parts = t.split(".")
+                for i in range(1, len(parts) + 1):
+                    m = ".".join(parts[:i])
+                    if m in self.trees and m != user:
+                        self._link(m, user, "resolved", "import")
+
     def _scan_module(self, mod):
-        tree = self.trees[mod][1]
+        """모듈 최상위 문장을 읽는다. 문장 하나를 읽다 멈추면(깊이가 너무 깊은 식 등) 그 파일을 읽지 못한 파일로 남기고
+        다음 문장으로 넘어간다 — 멈춘 것이 "후보 없음 = 안전"으로 읽히지 않게(신뢰성 검토 §2-4)."""
+        path, tree, _ = self.trees[mod]
         for s in _toplevel(tree.body):
-            if isinstance(s, (ast.Import, ast.ImportFrom)):
-                continue
-            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self._scan(mod, f"{mod}.{s.name}", s, cls=None)
-                self._decorator_registration(mod, f"{mod}.{s.name}", s)
-            elif isinstance(s, ast.ClassDef):
-                cq = f"{mod}.{s.name}"
-                for b in s.body:
-                    if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        self._scan(mod, f"{cq}.{b.name}", b, cls=cq)
-                        self._decorator_registration(mod, f"{cq}.{b.name}", b)
-                    else:
-                        self._scan(mod, cq, b, cls=cq)
-                for dec in s.decorator_list:
-                    self._scan(mod, cq, dec, cls=None)
-            elif isinstance(s, (ast.Assign, ast.AnnAssign)):
-                targets = s.targets if isinstance(s, ast.Assign) else [s.target]
-                names = [n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)]
-                if names == ["__all__"]:
-                    continue                    # 내보낼 이름 목록 — 재노출은 _exported·aliases에서 따로 다룬다
-                for n in names:
-                    self._scan(mod, f"{mod}.{n}", s.value if s.value is not None else s, cls=None)
+            try:
+                self._scan_statement(mod, s)
+            except RecursionError:
+                self.unparsed.append(path)
+        try:
+            self._scan_headers(mod, tree.body)
+        except RecursionError:
+            self.unparsed.append(path)
+
+    def _scan_headers(self, mod, stmts):
+        """최상위 if·with·try 안의 문장은 _toplevel이 펼쳐 읽는다. 펼치며 빠지는 머리 부분(if의 조건, with의 문맥 관리자)도
+        import 때 실행되므로 모듈이 쓰는 것으로 읽는다 — `with Session() as s:`의 Session()·__enter__."""
+        for s in stmts:
+            if _is_main_guard(s):
+                self._scan_headers(mod, s.orelse)
+            elif isinstance(s, ast.If):
+                self._scan(mod, mod, ast.If(test=s.test, body=[], orelse=[]), cls=None)
+                self._scan_headers(mod, s.body)
+                self._scan_headers(mod, s.orelse)
+            elif isinstance(s, (ast.With, ast.AsyncWith)):
+                self._scan(mod, mod, type(s)(items=s.items, body=[]), cls=None)
+                self._scan_headers(mod, s.body)
+            elif isinstance(s, ast.Try) or type(s).__name__ == "TryStar":
+                for part in (s.body, s.orelse, s.finalbody, *[h.body for h in s.handlers]):
+                    self._scan_headers(mod, part)
+
+    def _scan_function(self, mod, q, fn, cls):
+        self._scan(mod, q, fn, cls=cls)
+        self._decorator_registration(mod, q, fn)
+        if fn.decorator_list:
+            self.stored.add(q)                   # 데코레이터에 넘겨진 함수 — 감싼 객체가 나중에 부른다(동적 호출과 잇는 근거)
+        for dec in fn.decorator_list:
+            callee = _dotted(dec.func if isinstance(dec, ast.Call) else dec)
+            target = self._resolve_in_scope(mod, callee) if callee else None
+            if not target and callee and "." in callee:
+                target = self._resolve_in_scope(mod, callee.rsplit(".", 1)[0])   # @registry.register → registry
+            if target:
+                self.stored_into[q].add(self.defs[target].module)
+            self._scan(mod, mod, dec, cls=None, calls_only=True, as_call=True)   # 데코레이터는 import 때 불린다
+        self._import_time(mod, fn.args.defaults + [k for k in fn.args.kw_defaults if k])
+
+    def _scan_class(self, mod, s, owner=None):
+        cq = f"{owner or mod}.{s.name}"
+        for b in s.body:
+            if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self._scan_function(mod, f"{cq}.{b.name}", b, cq)
+            elif isinstance(b, ast.ClassDef):
+                self._scan_class(mod, b, cq)
             else:
-                self._scan(mod, mod, s, cls=None)  # 최상위 실행문(app.add_route(...) 등)은 모듈이 쓰는 것으로 본다
+                self._scan(mod, cq, b, cls=cq)
+                self._import_time(mod, [b])     # 클래스 본문은 import 때 실행된다
+                if isinstance(b, (ast.Assign, ast.AnnAssign)) and b.value is not None:
+                    # 클래스 속성의 값은 그 속성 자체도 쓴다 — size = property(get_size, set_size)면 obj.size가 get_size를 부른다
+                    for t in (b.targets if isinstance(b, ast.Assign) else [b.target]):
+                        for n in _target_names(t):
+                            self._scan(mod, f"{cq}.{n}", b.value, cls=cq)
+                    if isinstance(b.value, ast.Call):
+                        self.dunder_users["__set_name__"].add(cq)   # 클래스 속성 = D() → 클래스를 만들 때 D.__set_name__
+        for dec in s.decorator_list:
+            self._scan(mod, cq, dec, cls=None)
+            self._scan(mod, mod, dec, cls=None, calls_only=True, as_call=True)
+        self._import_time(mod, s.bases + [k.value for k in s.keywords])
+
+    def _scan_statement(self, mod, s):
+        if isinstance(s, (ast.Import, ast.ImportFrom)):
+            self._import_edges(s, mod, mod)
+            return
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self._scan_function(mod, f"{mod}.{s.name}", s, None)
+        elif isinstance(s, ast.ClassDef):
+            self._scan_class(mod, s)
+        elif isinstance(s, (ast.Assign, ast.AnnAssign)):
+            targets = s.targets if isinstance(s, ast.Assign) else [s.target]
+            names = [n for t in targets for n in _target_names(t)]
+            if names == ["__all__"]:
+                return                          # 내보낼 이름 목록 — 재노출은 _exported·aliases에서 따로 다룬다
+            value = s.value if s.value is not None else s
+            for n in names:
+                self._scan(mod, f"{mod}.{n}", value, cls=None)
+                self._rebinding(mod, n, value)
+            if any(not isinstance(t, ast.Name) for t in targets):
+                self._scan(mod, mod, s, cls=None)   # mailer.send = fake_send(몽키패치), os.environ[k] = v — 모듈이 실행
+            self._import_time(mod, [value])
+        else:
+            self._scan(mod, mod, s, cls=None)  # 최상위 실행문(app.add_route(...) 등)은 모듈이 쓰는 것으로 본다
+
+    def _import_time(self, mod, nodes):
+        """import 때 실행되는 식(기본값·클래스 본문·최상위 대입의 값)을 모듈이 쓰는 것으로도 잇는다.
+        호출·문법 특수 메서드는 그대로, 이름을 값으로 담기만 한 것은 약한 연결(import 참조) — 담았다가 바로 부를 수 있다
+        ({f(): … for f in (func1, func2)})."""
+        for n in nodes:
+            if n is not None:
+                self._scan(mod, mod, n, cls=None, calls_only=True)
+
+    def _rebinding(self, mod, name, value):
+        """`parse = deprecated(parse)`처럼 import한 이름을 감싸 같은 이름에 다시 담으면, 값 안의 parse는 자기 자신이 아니라
+        import한 원래 정의다 → 원래 정의를 이 변수가 쓰는 것으로 잇는다(신뢰성 검토 §2-3 9번)."""
+        imp = self.imports.get(mod, {}).get(name)
+        if not imp or not any(isinstance(x, ast.Name) and x.id == name for x in ast.walk(value)):
+            return
+        q = self.resolve(imp)
+        self._link(q, f"{mod}.{name}", "resolved", "arg")
 
     def _decorator_registration(self, mod, q, node):
         """`@router.get("/x")`·`@app.route(...)`·`@registry.register`처럼 **객체의 메서드로 등록하는** 데코레이터 →
@@ -1105,12 +1398,14 @@ class Index:
             if not dotted or "." not in dotted:
                 continue
             recv = self._resolve_in_scope(mod, dotted.rsplit(".", 1)[0])
-            if recv and self.defs[recv].kind in ("variable", "class"):
+            # 함수에 등록(@process.register(int) — singledispatch): 그 함수를 부르면 인자 종류에 따라 등록된 함수가 실행된다
+            if recv and self.defs[recv].kind in ("variable", "class", "function", "method"):
                 self._link(q, recv, "resolved", "ref")
 
-    def _scan(self, mod, user, node, cls):
+    def _scan(self, mod, user, node, cls, calls_only=False, as_call=False):
         is_func = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         local_imports, local_names, local_types, self_names = {}, set(), {}, set()
+        annotated = set()
         if is_func:
             a = node.args
             params = a.posonlyargs + a.args + a.kwonlyargs
@@ -1127,6 +1422,7 @@ class Index:
                     c = self._class_of(mod, p.annotation, local_imports)
                     if c:
                         local_types[p.arg] = c
+                        annotated.add(p.arg)    # 타입 표시는 강제되지 않는다 — 다른 객체일 수도 있어 같은 이름 추정도 함께 둔다
             d = self.defs.get(user)
             for n in ast.walk(node):
                 if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and d:
@@ -1153,17 +1449,33 @@ class Index:
         v = _RefVisitor(self, mod, user, cls, local_imports, local_names - set(local_imports) - set(local_types),
                         local_types, self_names)
         v.local_alts = local_alts
+        v.root = node if is_func else None
+        v.calls_only = calls_only
+        # import 때 실행되는 식에서 이름을 값으로 담기만 한 것은, 그 식에 호출이 있을 때만(담았다가 부를 수 있을 때만) 약하게 잇는다
+        v.import_refs = calls_only and not as_call and any(isinstance(c, ast.Call) for c in ast.walk(node))
+        v.annotated = annotated - {first} if is_func and self_names else annotated
+        if as_call:
+            v.calls.add(id(node))                # 데코레이터 이름(@register)은 함수를 넘겨 부르는 호출이다
         v.visit(node)
 
     # ── 5. 고친 줄 → 정의 ────────────────────────────────
     def defs_at(self, path, lines):
-        """파일의 줄 번호들 → 그 줄을 품은 가장 안쪽 정의(메서드 > 클래스 > 함수·변수). 모듈 최상위 줄은 뺀다."""
-        in_file = [d for d in self.defs.values() if d.path == path and d.kind != "module"]
+        """파일의 줄 번호들 → 그 줄을 품은 가장 안쪽 정의(메서드 > 클래스 > 함수·변수).
+        - 데코레이터 줄은 그 정의의 줄이다
+        - 같은 이름의 두 번째 정의(if/else·setter)도 그 이름으로 친다
+        - 가장 안쪽이 여럿이면(A = B = {…}) 모두
+        - 정의 밖의 최상위 실행문(app.add_url_rule(...)·_init())이면 모듈 자체 — import 때 실행되기 때문
+        import 줄·빈 줄·주석만 바뀐 곳은 시작점으로 삼지 않는다."""
+        rs = self.ranges.get(path, [])
+        mod = next((m for m, (p, _, _) in self.trees.items() if p == path), None)
         out = set()
         for ln in lines:
-            hit = [d for d in in_file if d.lineno <= ln <= d.end]
+            hit = [(e - s, q) for s, e, q in rs if s <= ln <= e and q in self.defs]
             if hit:
-                out.add(min(hit, key=lambda d: d.end - d.lineno).qname)
+                best = min(span for span, _ in hit)
+                out |= {q for span, q in hit if span == best}
+            elif mod and any(s <= ln <= e for s, e in self.toplevel.get(path, ())):
+                out.add(mod)
         return out
 
 
@@ -1178,6 +1490,10 @@ class _RefVisitor(ast.NodeVisitor):
         self.local_types, self.self_names = local_types, self_names
         self.calls = set()                       # 호출되는 식(node id) — 호출인지 값으로 넘김인지 가른다
         self.args = set()                        # 다른 호출의 인자로 넘겨지는 식(node id)
+        self.root = None                         # 지금 읽는 함수(기본값·데코레이터는 그 바깥 범위에서 실행된다)
+        self.calls_only = False                  # import 때 실행되는 식: 호출은 그대로, 이름을 담기만 한 것은 약하게(import_refs)
+        self.import_refs = False
+        self.annotated = set()                   # 타입 표시로 클래스를 정한 매개변수
 
     def _how(self, node):
         if id(node) in self.calls:
@@ -1188,10 +1504,18 @@ class _RefVisitor(ast.NodeVisitor):
     # 클래스 필드의 타입 표시는 pydantic이 실행한다 → 이 둘만 약한 연결(타입표시)로 잇는다(D-020: 제외보다 판단 불가가 이긴다).
     # 지역 변수 타입 표시는 잇지 않는다. 반환 타입 표시는 "객체를 돌려주는 함수"(강한 연결)로 따로 쓴다
     def visit_FunctionDef(self, node):
+        outer = node is self.root
+        if outer:
+            # 데코레이터와 기본값은 함수 바깥 범위에서 실행된다 — `def f(x, find_user=find_user)`의 오른쪽은 매개변수가 아니라
+            # 바깥의 find_user다(신뢰성 검토 §2-3 4번)
+            saved = (self.local_names, self.local_types)
+            self.local_names, self.local_types = set(), {}
         for d in node.decorator_list:
             self.visit(d)
         for x in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
             self.visit(x)
+        if outer:
+            self.local_names, self.local_types = saved
         a = node.args
         for arg in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
             if arg.annotation is not None:
@@ -1246,12 +1570,165 @@ class _RefVisitor(ast.NodeVisitor):
             return
         if fname in ("getattr", "hasattr") and fname not in self.local_names:
             self._attr_unknown()                # getattr(x, "foo")도 x.foo와 같다
+        if (fname in ("setattr", "delattr") and fname not in self.local_names) or (_dotted(node.func) or "") in ("object.__setattr__", "object.__delattr__"):
+            self._any(*(("__setattr__", "__set__") if "set" in (fname or _dotted(node.func)) else ("__delattr__", "__delete__")))
+        if fname in ("eval", "exec", "compile") and fname not in self.local_names and node.args \
+                and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            try:                                 # eval("func()") — 글자 그대로인 코드는 읽어서 같은 정의가 쓰는 것으로 본다
+                self.visit(ast.parse(node.args[0].value, mode="exec"))
+            except (SyntaxError, ValueError, RecursionError):
+                pass
         if fname in BUILTIN_DUNDER and fname not in self.local_names and node.args:
             self._dunder(BUILTIN_DUNDER[fname], node.args[0])
+            if fname == "str":
+                self._dunder("__repr__", node.args[0])   # __str__이 없으면 __repr__
+        self._construct_self(node)
+        self._syntax_calls(node, fname)
+        self._stored_into(node)
         self._registration_call(node)
         self.calls.add(id(node.func))
         self.args |= {id(a) for a in node.args} | {id(k.value) for k in node.keywords}
         self.generic_visit(node)
+
+    def _construct_self(self, node):
+        """클래스 안에서 자기 클래스로 객체를 만드는 호출: cls(...)·type(self)(...)·self.__class__(...).
+        cls는 하위 클래스일 수도 있으므로(Sub.create()가 부모의 classmethod를 물려받음) 하위 클래스까지 잇는다.
+        self(...)는 객체를 부르는 것이라 __call__(신뢰성 검토 §2-3 1번)."""
+        f, idx = node.func, self.idx
+        if not self.cls:
+            return
+        own = (isinstance(f, ast.Name) and f.id in self.self_names and f.id != "self"
+               or isinstance(f, ast.Call) and isinstance(f.func, ast.Name) and f.func.id == "type" and len(f.args) == 1
+               and isinstance(f.args[0], ast.Name) and f.args[0].id in self.self_names
+               or isinstance(f, ast.Attribute) and f.attr == "__class__" and isinstance(f.value, ast.Name) and f.value.id in self.self_names)
+        if own:
+            # 메타클래스의 메서드 안 cls()는 그 메타클래스를 쓰는 클래스로 객체를 만든다(Meta.create → Model())
+            family, todo = [], [self.cls] + list(_meta_classes(idx, self.cls))
+            while todo:
+                c = todo.pop()
+                if c not in family:
+                    family.append(c)
+                    todo += idx.subclasses.get(c, [])
+            for c in family:
+                idx._link(c, self.user, "resolved", "call")
+        elif isinstance(f, ast.Name) and f.id == "self" and "self" in self.self_names:
+            self._dunder("__call__", f)
+
+    def _stored_into(self, node):
+        """함수를 다른 호출의 인자로 넘기면(register("upload", f), app.add_handler(f)) 받은 쪽 모듈을 적어 둔다."""
+        idx = self.idx
+        callee = _dotted(node.func)
+        if not callee or callee.split(".")[0] in self.local_names:
+            return
+        target = idx._resolve_in_scope(self.mod, callee, self.local_imports)
+        if not target and "." in callee:
+            target = idx._resolve_in_scope(self.mod, callee.rsplit(".", 1)[0], self.local_imports)
+        if not target:
+            return                               # 패키지 밖(threading.Thread, sorted 등) — 거기서 부르는 연결은 이미 강하게 있다
+        for a in list(node.args) + [k.value for k in node.keywords]:
+            d = _dotted(a)
+            if not d or d.split(".")[0] in self.local_names:
+                continue
+            q = idx._resolve_in_scope(self.mod, d, self.local_imports)
+            if q and idx.defs[q].kind in ("function", "method"):
+                idx.stored_into[q].add(idx.defs[target].module)
+
+    def _iterate(self, operand, is_async=False):
+        for name in (("__aiter__", "__anext__") if is_async else ("__iter__", "__next__")):
+            self._dunder(name, operand)
+
+    def _truth(self, test):
+        """참·거짓 판정(if x, while x, not x, x and y) → x.__bool__, 없으면 __len__."""
+        for t in (test.values if isinstance(test, ast.BoolOp) else [test]):
+            if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
+                t = t.operand
+            if isinstance(t, (ast.Name, ast.Attribute, ast.Call, ast.Subscript)):
+                self._dunder("__bool__", t)
+                self._dunder("__len__", t)
+
+    def _any(self, *names):
+        """대상을 알 수 없는 특수 메서드 사용(sorted가 원소의 __lt__를 부르는 것 등) — 그 이름의 메서드 전부와 추정 연결."""
+        for n in names:
+            self.idx.dunder_users[n].add(self.user)
+
+    def _syntax_calls(self, node, fname):
+        """이름으로 부르지 않아도 함수가 대신 부르는 특수 메서드(신뢰성 검토 §2-2):
+        list(x)·sorted(x) 등은 __iter__·__next__, sorted·min·max는 비교, print·format·로그는 __str__·__format__,
+        open(p)는 __fspath__, pickle·copy는 __reduce__·__deepcopy__ 등, range(i)는 __index__."""
+        args = node.args
+        dotted = _dotted(node.func) or ""
+        if dotted.startswith("itertools.") or dotted in ITER_DOTTED:
+            for a in args:
+                self._iterate(a)
+                if dotted in ("bytes", "bytearray"):
+                    self._dunder("__len__", a)
+                    self._dunder("__length_hint__", a)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "extend" and args:
+            for n in ("__iter__", "__next__", "__len__", "__length_hint__"):   # list.extend(x)
+                self._dunder(n, args[0])
+        if fname == "reversed" and args:
+            for n in ("__len__", "__getitem__"):  # __reversed__가 없으면 len과 []로 거꾸로 읽는다
+                self._dunder(n, args[0])
+        if (isinstance(node.func, ast.Call) and isinstance(node.func.func, ast.Name) and node.func.func.id == "type"
+                and len(node.func.args) == 1 and not (isinstance(node.func.args[0], ast.Name) and node.func.args[0].id in self.self_names)):
+            self._any("__init__", "__new__")     # type(x)(...) — x의 클래스로 객체를 만든다(클래스를 모름)
+        if dotted.rsplit(".", 1)[-1] == "closing" and args:
+            self.idx._guess("close", self.user)  # contextlib.closing(x) → with을 나갈 때 x.close()
+        if fname and fname not in self.local_names:
+            if fname in ITER_FUNCS:
+                for a in (args[1:] if fname in ("map", "filter") else args):
+                    self._iterate(a)
+                    if fname in ("list", "tuple", "set", "frozenset", "dict"):
+                        self._dunder("__len__", a)          # 미리 크기를 잡으려고 len·length_hint를 부른다
+                        self._dunder("__length_hint__", a)
+            if fname in ("sorted", "min", "max"):
+                self._any("__lt__", "__gt__", "__le__", "__ge__")
+            if fname == "print":
+                for a in args:
+                    self._dunder("__str__", a)
+            if fname in ("range", "bin", "hex", "oct") and args:
+                for a in args:
+                    self._dunder("__index__", a)
+        for a in args:
+            if isinstance(a, ast.Starred):
+                self._iterate(a.value)
+        for k in node.keywords:
+            if k.arg is None:                    # f(**x) → x.keys()·x[k]
+                self._dunder("__getitem__", k.value)
+                self.idx._guess("keys", self.user)
+        attr = node.func.attr if isinstance(node.func, ast.Attribute) else None
+        if attr == "join" and args:
+            self._iterate(args[0])
+        if attr == "sort":
+            self._any("__lt__", "__gt__", "__le__", "__ge__")
+        if attr == "format":
+            for a in args + [k.value for k in node.keywords]:
+                self._dunder("__format__", a)
+                self._dunder("__str__", a)
+                self._dunder("__repr__", a)
+            fmt = node.func.value
+            if isinstance(fmt, ast.Constant) and isinstance(fmt.value, str):   # "{0.name}".format(user) → user.name
+                try:
+                    fields = [f for _, f, _, _ in string.Formatter().parse(fmt.value) if f]
+                except ValueError:
+                    fields = []
+                for f in fields:
+                    for a in re.findall(r"\.(\w+)", f):
+                        self.idx._guess(a, self.user)
+                    if "." in f:
+                        self._attr_unknown()
+        if attr in LOG_METHODS and len(args) > 1:
+            for a in args[1:]:
+                self._dunder("__str__", a)
+                self._dunder("__repr__", a)
+        if args and (dotted in FSPATH_FUNCS or dotted.startswith("os.path.")):
+            self._dunder("__fspath__", args[0])
+        if args and dotted.rsplit(".", 1)[-1] in ("dumps", "dump") and dotted.split(".")[0] in ("pickle", "cPickle", "cloudpickle", "dill"):
+            for n in ("__reduce_ex__", "__reduce__", "__getstate__"):
+                self._dunder(n, args[0])
+        if args and dotted in ("copy.copy", "copy.deepcopy"):
+            for n in (("__deepcopy__",) if dotted.endswith("deepcopy") else ("__copy__",)) + ("__reduce_ex__", "__reduce__"):
+                self._dunder(n, args[0])
 
     def _type_check(self, node):
         """isinstance의 두 번째 인자. 클래스 이름(과 그 튜플)은 검사용 언급이라 잇지 않는다. 그 밖의 식은 실행된다
@@ -1304,16 +1781,121 @@ class _RefVisitor(ast.NodeVisitor):
             name = COMPARE_DUNDER.get(type(op))
             if name:
                 self._dunder(name, right if name == "__contains__" else node.left)
+            if isinstance(op, (ast.In, ast.NotIn)):
+                self._iterate(right)             # __contains__가 없으면 __iter__로 찾는다
+                self._dunder("__hash__", node.left)   # 집합·딕셔너리에서 찾으면 __hash__
         self.generic_visit(node)
 
     def visit_FormattedValue(self, node):
         self._dunder("__format__", node.value)
         self._dunder("__str__", node.value)
+        if node.conversion in (ord("r"), ord("a")):   # f"{x!r}"·f"{x=}"는 __repr__
+            self._dunder("__repr__", node.value)
+        self.generic_visit(node)
+
+    def visit_Delete(self, node):
+        for t in node.targets:
+            if isinstance(t, ast.Name):
+                self._dunder("__del__", t)       # 마지막 참조가 사라지면 __del__
         self.generic_visit(node)
 
     def visit_For(self, node):
-        self._dunder("__iter__", node.iter)
+        self._iterate(node.iter)
         self.generic_visit(node)
+
+    def visit_AsyncFor(self, node):
+        self._iterate(node.iter, is_async=True)
+        self.generic_visit(node)
+
+    def visit_comprehension(self, node):
+        self._iterate(node.iter, is_async=bool(node.is_async))
+        for cond in node.ifs:
+            self._truth(cond)
+        self.generic_visit(node)
+
+    def visit_If(self, node):
+        self._truth(node.test)
+        self.generic_visit(node)
+
+    visit_While = visit_If
+    visit_IfExp = visit_If
+    visit_Assert = visit_If
+
+    def visit_BoolOp(self, node):
+        self._truth(node)
+        self.generic_visit(node)
+
+    def visit_Await(self, node):
+        self._dunder("__await__", node.value)
+        self.generic_visit(node)
+
+    def visit_YieldFrom(self, node):
+        self._iterate(node.value)
+        self.generic_visit(node)
+
+    def visit_Starred(self, node):
+        if isinstance(node.ctx, ast.Load):
+            self._iterate(node.value)            # [*x], f(*x)
+            self._dunder("__len__", node.value)
+            self._dunder("__length_hint__", node.value)
+        self.generic_visit(node)
+
+    def visit_Assign(self, node):
+        if any(isinstance(t, (ast.Tuple, ast.List)) for t in node.targets):
+            self._iterate(node.value)            # a, b = x
+        self._patch(node)
+        self.generic_visit(node)
+
+    def _patch(self, node):
+        """몽키패치: Greeter.greet = loud_greet, mailer.send = fake_send → 원래 이름을 부르면 새 함수가 실행될 수 있다(약한 연결)."""
+        val = _dotted(node.value)
+        new = self.idx._resolve_in_scope(self.mod, val, self.local_imports) if val and val.split(".")[0] not in self.local_names else None
+        if not new or self.idx.defs[new].kind not in ("function", "method"):
+            return
+        for t in node.targets:
+            if isinstance(t, ast.Attribute):
+                old_path = _dotted(t)
+                old = self.idx._resolve_in_scope(self.mod, old_path, self.local_imports) if old_path and old_path.split(".")[0] not in self.local_names else None
+                if old and old != new:
+                    self.idx._link(new, old, "patch", "call")
+
+    def visit_Dict(self, node):
+        for k in node.keys:
+            if k is not None:                    # {**x}의 x는 아래 generic_visit에서 읽는다
+                self._dunder("__hash__", k)
+        self.generic_visit(node)
+
+    def visit_Set(self, node):
+        for e in node.elts:
+            self._dunder("__hash__", e)
+        self.generic_visit(node)
+
+    def visit_Match(self, node):
+        """match 문: 클래스 패턴은 isinstance처럼 검사하고 키워드 속성을 읽는다, 매핑·시퀀스 패턴은 [], len을 쓴다."""
+        for case in node.cases:
+            for p in ast.walk(case.pattern):
+                if isinstance(p, ast.MatchClass):
+                    self._any("__instancecheck__", "__subclasscheck__", "__subclasshook__")
+                    for a in p.kwd_attrs:
+                        self.idx._guess(a, self.user)
+                    if p.kwd_attrs or p.patterns:
+                        self._attr_unknown()
+                elif isinstance(p, ast.MatchMapping):
+                    self._dunder("__getitem__", node.subject)
+                    self.idx._guess("get", self.user)
+                    self.idx._guess("keys", self.user)
+                elif isinstance(p, ast.MatchSequence):
+                    for n in ("__len__", "__getitem__"):
+                        self._dunder(n, node.subject)
+                    self._iterate(node.subject)
+                elif isinstance(p, ast.MatchValue):
+                    self._dunder("__eq__", node.subject)
+        self.generic_visit(node)
+
+    def visit_Import(self, node):
+        self.idx._import_edges(node, self.mod, self.user)   # 함수 안 import — 그 함수가 불릴 때 모듈 최상위 코드가 실행된다
+
+    visit_ImportFrom = visit_Import
 
     def visit_With(self, node):
         for item in node.items:
@@ -1321,7 +1903,11 @@ class _RefVisitor(ast.NodeVisitor):
             self._dunder("__exit__", item.context_expr)
         self.generic_visit(node)
 
-    visit_AsyncWith = visit_With
+    def visit_AsyncWith(self, node):
+        for item in node.items:
+            self._dunder("__aenter__", item.context_expr)
+            self._dunder("__aexit__", item.context_expr)
+        self.generic_visit(node)
 
     def _dunder(self, name, operand):
         """특수 메서드 대응표: float(x) → x.__float__. x의 클래스를 알면 확정, 모르면 그 이름의 메서드 전부로 추정."""
@@ -1334,14 +1920,26 @@ class _RefVisitor(ast.NodeVisitor):
             cls = self.cls
         elif isinstance(operand, ast.Name) and operand.id in self.local_types:
             cls = self.local_types[operand.id]
+        elif isinstance(operand, ast.Call) and _dotted(operand.func) and _dotted(operand.func).split(".")[0] not in self.local_names:
+            q = idx._resolve_in_scope(self.mod, _dotted(operand.func), self.local_imports)   # with Session() — 바로 만든 객체
+            if q and idx.defs[q].kind == "class":
+                cls = q
+            elif q and len(idx.returns.get(q, ())) == 1:
+                cls = next(iter(idx.returns[q]))
         if cls:
             idx._link(idx.lookup_attr(cls, name), self.user, "resolved")
             self._overrides(cls, name)
-        else:
+        if not cls or (isinstance(operand, ast.Name) and operand.id in self.annotated):
             idx.dunder_users[name].add(self.user)   # 그 이름의 메서드 전부와 추정 연결(_steps에서 꺼내 씀)
 
     def visit_Subscript(self, node):
         self._dunder(SUBSCRIPT_DUNDER.get(type(node.ctx), "__getitem__"), node.value)
+        if isinstance(node.ctx, ast.Load):
+            self._dunder("__missing__", node.value)          # dict 하위 클래스의 없는 키
+            self._dunder("__class_getitem__", node.value)    # C[int]
+        if not isinstance(node.slice, (ast.Slice, ast.Tuple, ast.Constant)):
+            self._dunder("__index__", node.slice)            # xs[i]
+            self._dunder("__hash__", node.slice)             # d[key]
         self.generic_visit(node)
 
     def visit_BinOp(self, node):
@@ -1349,6 +1947,10 @@ class _RefVisitor(ast.NodeVisitor):
         if n:
             self._dunder(f"__{n}__", node.left)
             self._dunder(f"__r{n}__", node.right)
+        if isinstance(node.op, ast.Mod) and not (isinstance(node.left, ast.Constant) and isinstance(node.left.value, (int, float))):
+            for v in (node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]):   # fmt % x(형식이 변수여도)
+                self._dunder("__str__", v)       # "%s" % x
+                self._dunder("__repr__", v)
         self.generic_visit(node)
 
     def visit_AugAssign(self, node):
@@ -1362,14 +1964,60 @@ class _RefVisitor(ast.NodeVisitor):
     def visit_UnaryOp(self, node):
         if type(node.op) in UNARY_DUNDER:
             self._dunder(UNARY_DUNDER[type(node.op)], node.operand)
+        if isinstance(node.op, ast.Not):
+            self._truth(node.operand)
         self.generic_visit(node)
 
     def visit_Name(self, node):
+        if self.calls_only and id(node) not in self.calls:
+            if self.import_refs and isinstance(node.ctx, ast.Load):
+                self.idx._link(self.idx._resolve_in_scope(self.mod, node.id, self.local_imports), self.user, "import_ref", "ref")
+            return
         if isinstance(node.ctx, ast.Load) and node.id not in self.local_names and node.id not in self.local_types:
-            q = self.idx._resolve_in_scope(self.mod, node.id, self.local_imports)
+            q = None
+            if self.cls and self.root is None and f"{self.cls}.{node.id}" in self.idx.defs:
+                q = f"{self.cls}.{node.id}"      # 클래스 본문에서는 그 클래스에 정의된 이름이 먼저다(size = property(get_size))
+            q = q or self.idx._resolve_in_scope(self.mod, node.id, self.local_imports)
             self.idx._link(q, self.user, "resolved", self._how(node))
+            if q is None:
+                self._module_getattr(self.idx.imports.get(self.mod, {}).get(node.id))
+
+    def _module_getattr(self, path):
+        """from api import thing에서 thing이 없으면 그 모듈의 __getattr__(name)이 불린다(모듈 수준 지연 노출)."""
+        if not path:
+            return
+        parts = path.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            m = ".".join(parts[:i])
+            if m in self.idx.trees:
+                self.idx._link(f"{m}.__getattr__" if f"{m}.__getattr__" in self.idx.defs else None, self.user, "resolved")
+                return
+
+    def _attr_write(self, node):
+        """x.a = v → __setattr__(그리고 a가 서술자면 __set__), del x.a → __delattr__·__delete__."""
+        names = ("__setattr__", "__set__") if isinstance(node.ctx, ast.Store) else ("__delattr__", "__delete__")
+        base, cls = node.value, None
+        if isinstance(base, ast.Name) and base.id in self.self_names:
+            cls = self.cls
+        elif isinstance(base, ast.Name) and base.id in self.local_types:
+            cls = self.local_types[base.id]
+        if cls:
+            self.idx._link(self.idx.lookup_attr(cls, names[0]), self.user, "resolved")
+            self._overrides(cls, names[0])
+            self._any(names[1])
+        else:
+            self._any(*names)
 
     def visit_Attribute(self, node):
+        if self.calls_only and id(node) not in self.calls:
+            d = _dotted(node)
+            if self.import_refs and d and d.split(".")[0] not in self.local_names | self.self_names:
+                self.idx._link(self.idx._resolve_in_scope(self.mod, d, self.local_imports), self.user, "import_ref", "ref")
+            if not d:
+                self.generic_visit(node)         # f().x처럼 안에 호출이 있으면 그 호출은 읽는다
+            return
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self._attr_write(node)
         attrs, base = [], node
         while isinstance(base, ast.Attribute):
             attrs.append(base.attr)
@@ -1381,6 +2029,9 @@ class _RefVisitor(ast.NodeVisitor):
             return
         if isinstance(base, ast.Name) and base.id in self.local_types:
             self._chain(self.local_types[base.id], attrs, how, overrides=True)
+            if base.id in self.annotated:       # 타입 표시는 강제되지 않는다 — 다른 클래스의 같은 이름도 약하게
+                for a in attrs:
+                    idx._guess(a, self.user, how)
             return
         if isinstance(base, ast.Name) and base.id in getattr(self, "local_alts", {}):
             # 반복문 변수가 모듈 목록의 원소 — 목록에 든 모듈 각각의 같은 이름을 확정으로 잇는다(vllm CMD_MODULES)
@@ -1390,6 +2041,9 @@ class _RefVisitor(ast.NodeVisitor):
         if isinstance(base, ast.Call) and isinstance(base.func, ast.Name) and base.func.id == "super" and self.cls:
             for b in idx.bases.get(self.cls, []):
                 idx._link(idx.lookup_attr(b, attrs[0]), self.user, "resolved", how)
+            # 다중 상속에서 super()는 객체의 실제 클래스 MRO에서 다음 클래스로 간다 — 하위 클래스가 함께 상속한 형제 클래스(약하게)
+            for sib in _mro_siblings(idx, self.cls):
+                idx._link(idx.lookup_attr(sib, attrs[0]), self.user, "guess", how)
             for a in attrs[1:]:
                 idx._guess(a, self.user, how)
             if attrs[1:]:
@@ -1409,6 +2063,10 @@ class _RefVisitor(ast.NodeVisitor):
                 idx._guess(a, self.user, how)
             if resolved_upto < len(attrs):
                 self._attr_unknown()
+                head = idx._resolve_in_scope(self.mod, ".".join([base.id] + attrs[:resolved_upto]), self.local_imports) if resolved_upto else \
+                    idx._resolve_in_scope(self.mod, base.id, self.local_imports)
+                if head and idx.defs[head].kind == "module" and f"{head}.__getattr__" in idx.defs:
+                    idx._link(f"{head}.__getattr__", self.user, "resolved")   # api.missing → api.__getattr__("missing")
             return
         for a in attrs:
             idx._guess(a, self.user, how)
@@ -1418,7 +2076,7 @@ class _RefVisitor(ast.NodeVisitor):
     def _attr_unknown(self):
         """종류를 모르는 객체의 속성 읽기(x.foo). 그 객체에 foo가 없으면 클래스의 __getattr__가, 언제나
         __getattribute__가 대신 실행된다 → 그 이름의 메서드 전부와 추정 연결(추적이 닿을 때 꺼내 씀, D-023)."""
-        for name in ("__getattr__", "__getattribute__"):
+        for name in ("__getattr__", "__getattribute__", "__get__"):   # 속성이 서술자면 그 클래스의 __get__
             self.idx.dunder_users[name].add(self.user)
 
     def _chain(self, cls, attrs, how, overrides):
@@ -1429,6 +2087,14 @@ class _RefVisitor(ast.NodeVisitor):
             last = i == len(attrs) - 1
             if cur and idx.defs.get(cur) and idx.defs[cur].kind == "class":
                 idx._link(idx.lookup_attr(cur, "__getattribute__"), self.user, "resolved")
+                v = idx.lookup_var(cur, a)      # 클래스 속성(cls.schemes) — 그 속성을 고친 수정의 시작점과 잇는다
+                if v:
+                    idx._link(v, self.user, "resolved", "ref")
+                    val = getattr(idx.defs[v].node, "value", None)
+                    dc = idx._class_of(idx.defs[v].module, val.func) if isinstance(val, ast.Call) else None
+                    if dc:                      # 속성 = D() 서술자 → 읽기는 D.__get__, 쓰기는 D.__set__
+                        idx._link(idx.lookup_attr(dc, "__get__"), self.user, "resolved")
+                        idx._link(idx.lookup_attr(dc, "__set__"), self.user, "resolved")
             m = idx.lookup_attr(cur, a) if cur else None
             if not m:
                 if cur and idx.defs.get(cur) and idx.defs[cur].kind == "class":
@@ -1498,9 +2164,9 @@ class Trace:
 
 def _edge_label(e):
     if e.kind == "resolved":
-        return "호출" if e.how == "call" else "등록·참조"
-    return ({"guess": "추정", "string": "문자열경로", "string_name": "문자열이름", "annotation": "타입표시"}.get(e.kind, e.kind)
-            + f"({e.fanout})")
+        return {"call": "호출", "import": "import 실행"}.get(e.how, "등록·참조")
+    return ({"guess": "추정", "string": "문자열경로", "string_name": "문자열이름", "annotation": "타입표시",
+             "import_ref": "import 참조", "patch": "덮어쓰기"}.get(e.kind, e.kind) + f"({e.fanout})")
 
 
 # 이름이 같다는 것만으로 이은 연결의 표시 — 같은 이름 정의가 둘 이상이면 우연일 수 있다(우연 의심 판별)
@@ -1511,10 +2177,15 @@ def _steps(idx, cur, seeds, max_fanout):
     """한 정의에서 다음으로 갈 곳 → [(정의, 강한 연결인가, 연결 종류)]."""
     d = idx.defs[cur]
     out = []
-    if cur in idx.alias_of:
-        return out                               # 별칭을 쓰는 곳은 클래스 쪽에서 이미 따라간다
+    if cur in idx.alias_of and cur not in seeds:
+        return out                               # 별칭을 쓰는 곳은 클래스 쪽에서 이미 따라간다(별칭 자체를 고쳤으면 직접 따라감)
     for e in idx.uses.get(cur, []):
         if e.kind != "resolved" and max_fanout is not None and e.fanout > max_fanout:
+            continue
+        if e.how not in ("call", "import") and idx.defs.get(e.user) and idx.defs[e.user].kind == "module":
+            # 모듈(import 때 실행되는 코드)이 언급만 함 — @app.post의 app, 등록 함수에 넘긴 클래스. import는 등록만 하고
+            # 취약 코드는 나중(요청이 올 때 등)에 실행되므로 "import만 해도 실행"은 확정이 아니다 → 약한 연결
+            out.append((e.user, False, _edge_label(e) if e.kind != "resolved" else "import 때 언급"))
             continue
         if d.kind == "class" and e.user in idx.alias_names.get(cur, ()):
             out.append((e.user, True, "클래스 별칭"))   # MemorySaver = InMemorySaver — 같은 클래스의 다른 이름
@@ -1544,6 +2215,20 @@ def _steps(idx, cur, seeds, max_fanout):
         if max_fanout is None or fan <= max_fanout:
             out += [(u, False, f"특수메서드추정({fan})") for u in idx.dunder_users[name] if u != cur and idx._evidence(u, cur)]
     if d.kind == "method":
+        name = cur.rsplit(".", 1)[-1]
+        for t in _meta_classes(idx, d.parent):
+            # 메타클래스의 __call__은 그 메타클래스를 쓰는 클래스로 객체를 만들 때, __new__·__init__은 클래스를 정의할 때 실행된다
+            if name == "__call__":
+                out += [(e.user, True, "메타클래스 호출") for e in idx.uses.get(t, []) if e.kind == "resolved" and e.how == "call"]
+            elif name in ("__new__", "__init__", "__prepare__"):
+                out += [(t, True, "메타클래스 생성"), (idx.defs[t].module, True, "메타클래스 생성")]
+        if name in CONSTRUCTORS:
+            meta = idx.metaclass_of.get(d.parent)   # 메타클래스의 __call__이 super().__call__()로 이 생성자를 부른다
+            if meta and idx.lookup_attr(meta, "__call__"):
+                out.append((idx.lookup_attr(meta, "__call__"), True, "메타클래스 호출"))
+        if name == "__init_subclass__":         # 하위 클래스를 정의할 때(import 때) 실행된다
+            for s in _descendants(idx, d.parent):
+                out += [(s, True, "하위클래스 정의"), (idx.defs[s].module, True, "하위클래스 정의")]
         out.append((d.parent, True, "메서드→클래스"))   # 사용자는 클래스로 객체를 만들어 메서드를 부른다
         if cur.rsplit(".", 1)[-1] in CONSTRUCTORS:
             out += [(e.user, True, "생성자→객체생성") for e in idx.uses.get(d.parent, []) if e.kind == "resolved" and e.how == "call"]
@@ -1555,6 +2240,52 @@ def _steps(idx, cur, seeds, max_fanout):
     if d.kind == "class":
         out += [(s, True, "하위클래스") for s in idx.subclasses.get(cur, ())]
         out += [(f, True, "객체반환함수") for f in _factories(idx, cur)]
+    return out
+
+
+def _descendants(idx, cls):
+    out, todo = set(), list(idx.subclasses.get(cls, []))
+    while todo:
+        c = todo.pop()
+        if c not in out:
+            out.add(c)
+            todo += idx.subclasses.get(c, [])
+    return out
+
+
+def _ancestors(idx, cls):
+    out, todo = set(), list(idx.bases.get(cls, []))
+    while todo:
+        c = todo.pop()
+        if c not in out:
+            out.add(c)
+            todo += idx.bases.get(c, [])
+    return out
+
+
+def _mro_siblings(idx, cls):
+    """cls의 하위 클래스가 함께 상속한, cls의 조상이 아닌 클래스(다이아몬드 상속에서 super()가 갈 수 있는 곳)."""
+    mine = _ancestors(idx, cls) | {cls}
+    out = set()
+    for s in _descendants(idx, cls) | {cls}:
+        out |= _ancestors(idx, s)
+    return out - mine - _descendants(idx, cls)
+
+
+def _meta_classes(idx, meta):
+    """메타클래스 meta(또는 그 하위 메타클래스)를 쓰는 클래스와 그 하위 클래스."""
+    metas, todo = set(), [meta]
+    while todo:
+        m = todo.pop()
+        if m not in metas:
+            metas.add(m)
+            todo += idx.subclasses.get(m, [])
+    out, todo = set(), [c for c, m in idx.metaclass_of.items() if m in metas]
+    while todo:
+        c = todo.pop()
+        if c not in out:
+            out.add(c)
+            todo += idx.subclasses.get(c, [])
     return out
 
 
@@ -1601,7 +2332,12 @@ def trace(idx, seeds, max_fanout=None):
             cur = q.popleft()
             depth = out[cur][0]
             d = idx.defs[cur]
-            steps = [(n, strong, lab) for n, strong, lab in _steps(idx, cur, seeds, max_fanout) if (strong or not only_strong) and n in idx.defs]
+            raw = _steps(idx, cur, seeds, max_fanout)
+            if cur in seeds and d.kind == "module":
+                # 고친 줄이 모듈 최상위 실행문이면 모듈 자체가 시작점이 된다. 수정 커밋에는 이 취약점과 무관한 최상위 변경(import 정리·등록 추가)도
+                # 섞이므로, 거기서 import로 퍼지는 연결은 지우지 않되 약한 연결(판단 불가)로 둔다
+                raw = [(n, False, lab) for n, _, lab in raw]
+            steps = [(n, strong, lab) for n, strong, lab in raw if (strong or not only_strong) and n in idx.defs]
             if only_strong is None:              # clean: 우연일 수 있는 연결 빼기
                 steps = [x for x in steps if not (x[2].startswith(GUESS_LABELS) and not x[2].endswith("(1)"))]
             # 같은 곳으로 가는 연결이 여럿이면 더 확실한 것을 먼저 기록(경로 설명·우연 의심 판별이 정확해지게)
@@ -1610,14 +2346,18 @@ def trace(idx, seeds, max_fanout=None):
             # 막힌 곳: 비공개 정의인데 부르는 곳이 없다(메서드 → 자기 클래스 연결은 부르는 곳이 아니다 —
             # 클래스가 공개여도 사용자는 비공개 메서드를 직접 부르지 않는다)
             callers = [n for n in nexts if not (d.kind == "method" and n == d.parent)]
-            if only_strong is False and not callers and d.kind != "module" and not (_public_path(cur) or cur in al):
-                dyn = _dynamic_near(idx, cur)
-                if dyn:
-                    steps += [(n, "동적호출") for n in dyn]
-                else:
+            if only_strong is not True and d.kind != "module":
+                # 동적 호출 — 신뢰성 검토 §2-3 2번
+                # - 이름으로 찾는 호출(globals()[이름], getattr(self, 이름))은 같은 모듈·클래스의 어떤 정의든 부를 수 있다 → 모든 정의에 잇는다
+                # - 값으로 넘겨진(등록·보관된) 함수는, 그 값을 받은 함수가 있는 모듈의 동적 호출과 잇는다(register → dispatch)
+                # - 비공개인데 부르는 곳이 없는 막힌 곳은 같은 모듈·클래스의 동적 호출 전부와 잇는다(D-020)
+                dyn = _dynamic_near(idx, cur, names_only=not FEATURES["dyn_near_all"]) + _dynamic_stored(idx, cur)
+                private_dead = not callers and not (_public_path(cur) or cur in al)
+                if private_dead:
+                    dyn += _dynamic_near(idx, cur)
+                if only_strong is False and private_dead and not dyn:
                     t.dead_ends.append(cur)
-            elif only_strong is None and not callers and d.kind != "module" and not (_public_path(cur) or cur in al):
-                steps += [(n, "동적호출") for n in _dynamic_near(idx, cur)]
+                steps += [(n, "동적호출") for n in dict.fromkeys(dyn)]
             for n, lab in steps:
                 if n not in out:
                     out[n] = (depth + 1, cur, lab)
@@ -1643,12 +2383,61 @@ def is_coincidental(t, q):
     return q in t.reached and q not in t.clean
 
 
-def _dynamic_near(idx, q):
+def _dynamic_near(idx, q, names_only=False):
     """막힌 정의와 같은 클래스·모듈에 있는 동적 호출·이름 없는 호출 정의 — getattr(self, 변수)나 표·속성에서 꺼내
     불릴 수 있다. 이것조차 보이지 않는 막힌 곳은 정적 분석의 한계로 남긴다(D-020)."""
     d = idx.defs[q]
     scope = d.parent or d.module
-    return [x for x in idx.dynamic if x != q and (idx.defs[x].parent == scope or (not idx.defs[x].parent and idx.defs[x].module == d.module))]
+    key = "_dyn_scope_names" if names_only else "_dyn_scope_all"
+    cache = getattr(idx, key, None)
+    if cache is None:
+        cache = defaultdict(list)
+        for x in (idx.dynamic_names if names_only else idx.dynamic):
+            xd = idx.defs[x]
+            cache[xd.parent or xd.module].append(x)        # 클래스 안 메서드는 그 클래스로
+            if xd.parent:
+                continue
+            if xd.kind == "module":
+                cache[("module", xd.qname)].append(x)
+            else:
+                cache[("module", xd.module)].append(x)     # 모듈 수준 함수는 그 모듈 전체로
+        setattr(idx, key, cache)
+    out = list(cache.get(scope, ())) if d.parent else []
+    out += cache.get(("module", d.module), ())
+    return [x for x in dict.fromkeys(out) if x != q]
+
+
+def _dynamic_stored(idx, q):
+    """값으로 넘겨지거나 담긴(등록·보관된) 함수·메서드 → 그 값을 받은 패키지 안 함수의 모듈(과 자기 모듈)에 있는 동적 호출.
+    어디에 담겼다가 어디서 꺼내 불리는지 코드로 따라갈 수 없어서, 받은 쪽 모듈의 동적 호출과 잇는다(추정, 판단 불가)."""
+    d = idx.defs[q]
+    value_users = [e.user for e in idx.uses.get(q, ()) if e.kind in ("resolved", "import_ref") and e.how in ("arg", "ref")]
+    if d.kind not in ("function", "method") or not (q in idx.stored or idx.stored_into.get(q) or value_users):
+        return []
+    cache = getattr(idx, "_dyn_by_module", None)
+    if cache is None:
+        cache = defaultdict(list)
+        for x in idx.dynamic:
+            cache[idx.defs[x].module].append(x)
+        idx._dyn_by_module = cache
+        idx._dyn_pkg = defaultdict(list)
+        for x in idx.dynamic:
+            m = idx.defs[x].module
+            idx._dyn_pkg[m.split(".")[0] if "." in m else ""].append(x)
+        imported_by = defaultdict(set)
+        for m, targets in idx.refs.items():
+            for t in targets:
+                imported_by[t].add(m)
+        idx._imported_by = imported_by
+    if FEATURES["dyn_stored_scope"] == "package":
+        return [x for x in idx._dyn_pkg.get(d.module.split(".")[0] if "." in d.module else "", ()) if x != q]
+    # 값이 흘러갈 수 있는 이웃: 이 함수의 모듈, 값을 받은 함수의 모듈, 값을 담은(변수·딕셔너리·인자) 정의의 모듈,
+    # 그리고 그 모듈들을 import하는 모듈(담긴 값을 가져다 부를 수 있다)
+    mods = {d.module} | set(idx.stored_into.get(q, ())) | {idx.defs[u].module for u in value_users if u in idx.defs}
+    for u in value_users:
+        mods |= idx.stored_into.get(u, set())    # 값을 담은 변수를 다시 다른 함수에 넘김(func1(d))
+    mods |= {m for x in list(mods) for m in idx._imported_by.get(x, ())}
+    return [x for m in mods for x in cache.get(m, ()) if x != q]
 
 
 # ── 7. 공개 이름 ─────────────────────────────────────────
@@ -1736,10 +2525,15 @@ def entry_points(idx, t):
     out = {"unparsed": sorted(idx.unparsed)}   # 비어 있지 않으면 사용자 코드 검사에서 여유 있음 → 판단 불가(사유: 읽지 못한 파일)
     strong_pub = public_names(idx, t.strong)
     weak_pub = public_names(idx, t.reached) - strong_pub
-    for grade, names in (("즉시 조치", strong_pub), ("판단 불가", weak_pub)):
+    al = aliases(idx)
+    mods = lambda qs: {q for q in qs if idx.defs.get(q) and idx.defs[q].kind == "module" and (_public_path(q) or q in al)}
+    strong_mods = mods(t.strong)
+    for grade, names, ms in (("즉시 조치", strong_pub, strong_mods), ("판단 불가", weak_pub, mods(t.reached) - strong_mods)):
         classes = sorted(q for q in names if idx.defs[q].kind == "class")
         factories = sorted(q for q in names if idx.returns.get(q, set()) & set(classes))
         funcs = sorted(q for q in names if idx.defs[q].kind in ("function", "method", "variable") and q not in factories)
         method_names = sorted({q.rsplit(".", 1)[-1] for q in names if idx.defs[q].kind == "method"})
-        out[grade] = {"classes": classes, "factories": factories, "functions": funcs, "method_names": method_names}
+        # modules: import만 해도 최상위 코드가 취약 코드를 실행하는 모듈(그 모듈이나 하위 모듈을 import하면 해당)
+        out[grade] = {"classes": classes, "factories": factories, "functions": funcs, "method_names": method_names,
+                      "modules": sorted(ms)}
     return out
