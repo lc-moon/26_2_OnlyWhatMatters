@@ -37,6 +37,7 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── show_answers.py      정답 작성 현황 — 채운 정답만 한 화면으로
 │   ├── measure_entrypoints.py 진입점 코드 추적의 재현율을 정답 20건으로 측정 (LLM 없음)
 │   ├── external_data.py     외부 정답 자료 받기·나누기·봉인(D-024, 자료는 ~/owm-external/)
+│   ├── bench_callgraph.py   호출 관계 벤치마크(PyCG 형식)로 놓친 연결·지어낸 강한 연결 측정(D-025)
 │   └── survey_dep_files.py  GitHub 파이썬 저장소 200개의 의존성 파일 형식·버전 고정 실측
 ├── eval/                    정답 데이터 — 사람이 채운다. 작성 규칙은 eval/README.md
 │   └── candidates.csv
