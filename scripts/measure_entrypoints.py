@@ -24,8 +24,8 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from analyze_osv import CANDIDATES_PATH, GH_COMMIT_RE, ROOT, github_headers  # noqa: E402
 from onlywhatmatters import entrypoints  # noqa: E402
-from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, changed_lines, default_enabled, entry_points, is_coincidental,  # noqa: E402
-                                         is_skipped, path_of, public_names, select_files, trace)
+from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, default_enabled, entry_points, is_coincidental,  # noqa: E402
+                                         is_skipped, patch_seeds, path_of, public_names, select_files, trace)
 
 SRC_DIR = ROOT / "data" / "src"
 OUT_DIR = ROOT / "data" / "entrypoints"
@@ -49,13 +49,22 @@ def fetch_source(owner, repo, sha, headers):
                     if not (rel.endswith((".py", ".pyi")) or rel.rsplit("/", 1)[-1] in DIST_MARKERS):
                         continue
                     dst = cache / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(tf.extractfile(m).read())
+                    try:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(tf.extractfile(m).read())
+                    except OSError:
+                        continue                 # 윈도우에서 쓸 수 없는 파일 이름(역슬래시 등) — 그 파일만 건너뛴다
+        cache.mkdir(parents=True, exist_ok=True)  # .py가 하나도 없는 저장소(다른 언어)여도 완료 표시를 남긴다
         done.write_text("ok")
     files = {}
     for p in cache.rglob("*"):
         if p.is_file() and p.name != ".complete":
-            files[p.relative_to(cache).as_posix()] = p.read_text(encoding="utf-8", errors="replace")
+            try:
+                files[p.relative_to(cache).as_posix()] = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                # 백신이 읽는 도중 격리한 파일 등(impacket 예제 스크립트 — Microsoft Defender). 빼면 조용히 사라지므로
+                # 문법 오류가 나는 내용(\0)으로 남겨 "읽지 못한 파일"이 되게 한다 → 엔진은 판단 불가로 올린다(D-021)
+                files[p.relative_to(cache).as_posix()] = "\0"
     return files
 
 
@@ -86,11 +95,11 @@ def measure(row, headers):
                 continue
             if is_skipped(fn) or not f.get("patch"):
                 continue
-            old_lines, new_lines = changed_lines(f["patch"])
-            if f["status"] != "added":
-                seeds |= old_idx.defs_at(f.get("previous_filename", fn), old_lines)
-            # 고친 후 쪽에서 잡힌 정의도 고치기 전 소스에 같은 이름이 있으면 시작점으로
-            seeds |= {q for q in new_idx.defs_at(fn, new_lines) if q in old_idx.defs}
+            if fn in old_idx.unnamed:            # 모듈 이름을 못 붙여 색인에서 빠진 파일 — 시작점을 잃는다(D-027: 여유 있음 금지)
+                res.setdefault("unnamed_seed_files", []).append(fn)
+            # 지운·바꾼 줄, 정의 안에 끼어든 추가 줄, 고친 후 쪽에서 고치기 전에도 있던 정의(patch_seeds)
+            seeds |= patch_seeds(old_idx, new_idx, f.get("previous_filename", fn), fn, f["patch"],
+                                 old_side=f["status"] != "added")
         res["seeds"] += sorted(seeds)
         for a in answers:                        # 정답 이름을 고치기 전 소스의 실제 정의로 맞춘다
             q = old_idx.resolve(a) or new_idx.resolve(a)
@@ -171,6 +180,7 @@ def main():
               f"즉시조치로 찾음 {s}/{a - u}  판단불가까지 {w}/{a - u}(우연 의심 {len(r['coincidental'])})  "
               f"후보 즉시 {r['candidates']['즉시 조치']} 판단불가 {r['candidates']['판단 불가']}  막힘 {len(r['dead_ends'])}"
               + (f"  읽지 못한 파일 {len(r['unparsed'])}" if r.get("unparsed") else "")
+              + (f"  이름 못 붙인 수정 파일 {len(r['unnamed_seed_files'])}" if r.get("unnamed_seed_files") else "")
               + (f"  .py밖 {len(r['non_py'])}" if r["non_py"] else ""), flush=True)
     write_review(results)
     summarize(results)

@@ -6,7 +6,7 @@
 
 import unittest
 
-from onlywhatmatters.entrypoints import Index, changed_lines, entry_points, trace
+from onlywhatmatters.entrypoints import Index, changed_lines, entry_points, patch_seeds, trace
 
 BASE = {"pyproject.toml": "", "pkg/__init__.py": ""}
 
@@ -311,3 +311,227 @@ class MainGuard(unittest.TestCase):
         idx, r = run(src)
         self.assertNotIn("pkg.m", entry_points(idx, r)["즉시 조치"]["modules"])
         self.assertIn("pkg.m.run_server", r.strong)
+
+
+class MacroBenchmarkHoles(unittest.TestCase):
+    """PyCG 큰 예제(개발 배치 40개)에서 찾은 구멍 — 2단계 마무리(D-024)."""
+
+    def reached(self, files, seed, user):
+        idx = Index({**BASE, **files})
+        return user in trace(idx, [seed]).reached, user in trace(idx, [seed]).strong
+
+    def test_getattr_self_in_base_reaches_subclass_methods(self):
+        # 부모의 getattr(self, 'visit_%s' % 종류)가 자식 클래스 메서드를 부른다(jmespath) — 판단 불가로라도 닿아야 한다
+        src = ("class Visitor:\n    def visit(self, node):\n        return getattr(self, 'visit_%s' % node['type'])(node)\n\n\n"
+               "class Tree(Visitor):\n    def visit_field(self, node):\n        return 1\n")
+        self.assertTrue(self.reached({"pkg/m.py": src}, "pkg.m.Tree.visit_field", "pkg.m.Visitor.visit")[0])
+
+    def test_bound_method_of_module_object_registered(self):
+        # register(style, func=converter.to_x) — 모듈 변수 객체의 메서드를 등록 함수에 넘김(pypinyin)
+        files = {"pkg/style.py": "_registry = {}\n\n\ndef register(style, func=None):\n    _registry[style] = func\n\n\n"
+                                 "def convert(p, style):\n    return _registry[style](p)\n",
+                 "pkg/bopo.py": "from pkg.style import register\n\n\nclass Conv:\n    def to_x(self, p):\n        return p\n\n\n"
+                                "converter = Conv()\nregister('b', func=converter.to_x)\n"}
+        self.assertTrue(self.reached(files, "pkg.bopo.Conv.to_x", "pkg.style.convert")[0])
+
+    def test_mixin_method_wins_in_subclass_mro(self):
+        # class Identifier(NameAliasMixin, TokenList): TokenList 메서드의 self.get_alias()가 믹스인 쪽을 부른다(sqlparse)
+        src = ("class NameAliasMixin:\n    def get_alias(self):\n        return 1\n\n\n"
+               "class TokenList:\n    def get_alias(self):\n        return None\n\n    def get_name(self):\n        return self.get_alias()\n\n\n"
+               "class Identifier(NameAliasMixin, TokenList):\n    pass\n")
+        self.assertTrue(self.reached({"pkg/m.py": src}, "pkg.m.NameAliasMixin.get_alias", "pkg.m.TokenList.get_name")[1])
+
+    def test_instance_attribute_overridden_by_subclass_property(self):
+        # 부모는 self.spec: HookSpec | None = None, 자식은 같은 이름 property(pluggy)
+        src = ("class HookSpec:\n    pass\n\n\nclass HookCaller:\n    def __init__(self):\n        self.spec: HookSpec | None = None\n\n"
+               "    def has_spec(self):\n        return self.spec is not None\n\n\n"
+               "class Subset(HookCaller):\n    @property\n    def spec(self):\n        return 2\n")
+        self.assertTrue(self.reached({"pkg/m.py": src}, "pkg.m.Subset.spec", "pkg.m.HookCaller.has_spec")[0])
+
+    def test_try_except_alternate_import(self):
+        # try: from ._speed import f / except ImportError: from ._pure import f — 뒤쪽 정의가 취약해도 이름을 쓰는 곳이 후보
+        files = {"pkg/_speed.py": "def f(x):\n    return x\n", "pkg/_pure.py": "def f(x):\n    return x\n",
+                 "pkg/api.py": "try:\n    from pkg._speed import f\nexcept ImportError:\n    from pkg._pure import f\n\n\n"
+                               "def run(x):\n    return f(x)\n"}
+        self.assertTrue(self.reached(files, "pkg._pure.f", "pkg.api.run")[0])
+
+    def test_lazy_loader_attach(self):
+        files = {"pkg/__init__.py": "import lazy_loader as lazy\n__getattr__, __dir__, __all__ = lazy.attach("
+                                    "__name__, submodules=['io'], submod_attrs={'core': ['f']})\n",
+                 "pkg/core.py": "def f():\n    return 1\n", "pkg/io.py": "def g():\n    return 2\n",
+                 "pkg/user.py": "import pkg\n\n\ndef h():\n    return pkg.f() + pkg.io.g()\n"}
+        self.assertTrue(self.reached(files, "pkg.core.f", "pkg.user.h")[0])
+        self.assertTrue(self.reached(files, "pkg.io.g", "pkg.user.h")[0])
+
+
+class InsertedLines(unittest.TestCase):
+    """줄만 추가된 곳의 시작점(patch_seeds) — MoreFixes 대조(외부 정답 검증 3단계)."""
+    OLD = "def a():\n    return 1\n\n\ndef b():\n    return 2\n"
+
+    def seeds(self, new, patch):
+        old_idx, new_idx = Index({**BASE, "pkg/m.py": self.OLD}), Index({**BASE, "pkg/m.py": new})
+        return patch_seeds(old_idx, new_idx, "pkg/m.py", "pkg/m.py", patch)
+
+    def test_new_function_between_does_not_seed_previous(self):
+        new = "def a():\n    return 1\n\n\ndef c():\n    return 3\n\n\ndef b():\n    return 2\n"
+        patch = "@@ -3,0 +4,4 @@\n+\n+def c():\n+    return 3\n+\n"
+        self.assertNotIn("pkg.m.a", self.seeds(new, patch))
+
+    def test_line_appended_at_function_end_still_seeds(self):
+        new = "def a():\n    check()\n    return 1\n\n\ndef b():\n    return 2\n"
+        patch = "@@ -1,2 +1,3 @@\n def a():\n+    check()\n     return 1\n"
+        self.assertIn("pkg.m.a", self.seeds(new, patch))
+
+    def test_line_added_after_last_statement(self):
+        new = "def a():\n    x = 1\n    return x\n\n\ndef b():\n    return 2\n"
+        old_patch = "@@ -1,2 +1,3 @@\n def a():\n-    return 1\n+    x = 1\n+    return x\n"
+        self.assertIn("pkg.m.a", self.seeds(new, old_patch))
+
+    def test_decorator_added(self):
+        new = "def a():\n    return 1\n\n\n@login_required\ndef b():\n    return 2\n"
+        patch = "@@ -4,0 +5,1 @@\n+@login_required\n"
+        self.assertIn("pkg.m.b", self.seeds(new, patch))
+
+
+class CrashGuards(unittest.TestCase):
+    def test_base_alias_from_call_attribute(self):
+        # _Distribution = get_dist().Distribution 처럼 이름 경로가 아닌 별칭을 부모로 써도 색인이 멈추지 않는다
+        src = "import setuptools\n_D = setuptools.dist_factory().Distribution\n\n\nclass Distribution(_D):\n    pass\n"
+        idx = Index({**BASE, "pkg/m.py": src})
+        self.assertIn("pkg.m.Distribution", idx.defs)
+
+
+class MockRound1Misses(unittest.TestCase):
+    """모의고사 1회차 독립 판정에서 나온 진짜 누락 2건."""
+
+    def test_class_field_reaches_class_users(self):
+        # 고친 것이 클래스 필드 — 그 클래스(하위 클래스 포함)로 객체를 만드는 곳이 후보여야 한다(fides)
+        src = ("class Schema:\n    url: str = None\n\n\nclass CreateWithId(Schema):\n    id: str = None\n\n\n"
+               "def create_default(data):\n    return CreateWithId(**data)\n")
+        idx, r = run(src, seed="pkg.m.Schema.url")
+        self.assertIn("pkg.m.create_default", r.reached)
+
+    def test_percent_format_with_locals(self):
+        # "%(IPv6address)s" % locals() — 문자열 안 이름으로 모듈 변수를 쓴다(oauthlib uri_validate)
+        src = ('IPv6address = r"[0-9a-f:]+"\nhost = "(%(IPv6address)s)" % locals()\n\n\n'
+               "import re\n\n\ndef is_absolute_uri(u):\n    return re.match(host, u)\n")
+        idx, r = run(src, seed="pkg.m.IPv6address")
+        self.assertIn("pkg.m.host", r.reached)
+        self.assertIn("pkg.m.is_absolute_uri", r.reached)
+
+    def test_str_format_with_globals(self):
+        src = 'A = "a"\nB = "{A}-x".format(**globals())\n\n\ndef use():\n    return B\n'
+        idx, r = run(src, seed="pkg.m.A")
+        self.assertIn("pkg.m.use", r.reached)
+
+
+class SourceDir(unittest.TestCase):
+    """배포 설정의 소스 뿌리(package_dir) — lib/ 아래 패키지도 사용자가 쓰는 이름(ansible…)으로 붙인다."""
+    MOD = {"lib/ansible/__init__.py": "", "lib/ansible/utils.py": "def edit_file():\n    return 1\n"}
+
+    def test_setup_py_package_dir(self):
+        idx = Index({"setup.py": "from setuptools import setup\nsetup(name='ansible', package_dir={'': 'lib'}, packages=['ansible'])\n", **self.MOD})
+        self.assertIn("ansible.utils.edit_file", idx.defs)
+
+    def test_setup_cfg_package_dir(self):
+        idx = Index({"setup.cfg": "[options]\npackage_dir =\n    =lib\npackages = find:\n", **self.MOD})
+        self.assertIn("ansible.utils.edit_file", idx.defs)
+
+    def test_pyproject_package_dir(self):
+        idx = Index({"pyproject.toml": '[tool.setuptools.package-dir]\n"" = "lib"\n', **self.MOD})
+        self.assertIn("ansible.utils.edit_file", idx.defs)
+
+    def test_src_layout_still_works(self):
+        idx = Index({"pyproject.toml": "", "src/pkg/__init__.py": "", "src/pkg/a.py": "def f():\n    return 1\n"})
+        self.assertIn("pkg.a.f", idx.defs)
+
+
+class AliasCycle(unittest.TestCase):
+    def test_private_modules_reexporting_each_other(self):
+        # 비공개 모듈이 서로를 다시 내보내도(jax) 공개 경로 모으기가 끝없이 길어지지 않는다
+        from onlywhatmatters.entrypoints import aliases, ALIAS_PATHS_PER_MODULE
+        files = {**BASE, "pkg/__init__.py": "from pkg import _a as a\n",
+                 "pkg/_a.py": "from pkg import _b as b\n\n\ndef f():\n    return 1\n",
+                 "pkg/_b.py": "from pkg import _a as a\n\n\ndef g():\n    return 2\n"}
+        al = aliases(Index(files))
+        self.assertIn("pkg.a.f", al["pkg._a.f"])
+        self.assertIn("pkg.a.b.g", al["pkg._b.g"])
+        self.assertTrue(all(len(v) <= ALIAS_PATHS_PER_MODULE for v in al.values()))
+        self.assertFalse(any("a.b.a" in x for v in al.values() for x in v))
+
+
+class MockRound2Miss(unittest.TestCase):
+    def test_conditional_star_imports(self):
+        # if/elif로 백엔드를 고르는 별표 import — 뒤쪽 분기의 함수가 고쳐져도 그 이름을 쓰는 곳이 후보(keras backend)
+        files = {**BASE,
+                 "pkg/backend/__init__.py": "import os\nB = os.environ.get('B')\nif B == 'cntk':\n    from .cntk_backend import *\n"
+                                            "elif B == 'theano':\n    from .theano_backend import *\nelse:\n    from .tf_backend import *\n",
+                 "pkg/backend/cntk_backend.py": "def conv(x):\n    return 1\n",
+                 "pkg/backend/theano_backend.py": "def conv(x):\n    return 2\n",
+                 "pkg/backend/tf_backend.py": "def conv(x):\n    return 3\n",
+                 "pkg/layers.py": "from pkg import backend as K\n\n\ndef layer(x):\n    return K.conv(x)\n"}
+        idx = Index(files)
+        for seed in ("pkg.backend.tf_backend.conv", "pkg.backend.theano_backend.conv", "pkg.backend.cntk_backend.conv"):
+            self.assertIn("pkg.layers.layer", trace(idx, [seed]).reached, seed)
+
+
+class NewFieldSeed(unittest.TestCase):
+    def test_new_field_appended_seeds_class(self):
+        # 클래스 끝에 새 필드를 덧붙인 수정 — 그 클래스가 시작점(bigflow BuildImageCacheParams.vault_endpoint_verify)
+        old = "class Params:\n    a: int = 1\n    b: str = ''\n\n\ndef build(p):\n    return Params(**p)\n"
+        new = "class Params:\n    a: int = 1\n    b: str = ''\n    verify: bool = True\n\n\ndef build(p):\n    return Params(**p)\n"
+        patch = "@@ -3,0 +4,1 @@\n+    verify: bool = True\n"
+        oi, ni = Index({**BASE, "pkg/m.py": old}), Index({**BASE, "pkg/m.py": new})
+        self.assertIn("pkg.m.Params", patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", patch))
+
+    def test_new_function_does_not_seed_neighbor(self):
+        old = "def a():\n    return 1\n"
+        new = "def a():\n    return 1\n\n\ndef b():\n    return 2\n"
+        patch = "@@ -2,0 +3,4 @@\n+\n+\n+def b():\n+    return 2\n"
+        oi, ni = Index({**BASE, "pkg/m.py": old}), Index({**BASE, "pkg/m.py": new})
+        self.assertEqual(set(), patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", patch))
+
+    def test_new_override_method_seeds_parent_method(self):
+        # 기존 하위 클래스에 부모 메서드를 덮어쓰는 새 메서드 — 부모 메서드를 부르는 곳이 후보(pandas#51)
+        base = ("class Index:\n    def _wrap(self, x):\n        return x\n\n    def join(self, o):\n        return self._wrap(o)\n\n\n"
+                "class Cat(Index):\n    def other(self):\n        return 1\n")
+        new = base + "\n    def _wrap(self, x):\n        return list(x)\n"
+        patch = "@@ -11,0 +12,3 @@\n+\n+    def _wrap(self, x):\n+        return list(x)\n"
+        oi, ni = Index({**BASE, "pkg/m.py": base}), Index({**BASE, "pkg/m.py": new})
+        seeds = patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", patch)
+        self.assertIn("pkg.m.Index._wrap", seeds)
+        self.assertIn("pkg.m.Index.join", trace(oi, seeds).reached)
+
+    def test_new_helper_method_does_not_seed_class(self):
+        old = "class C:\n    def a(self):\n        return 1\n"
+        new = old + "\n    def helper(self):\n        return 2\n"
+        patch = "@@ -3,0 +4,3 @@\n+\n+    def helper(self):\n+        return 2\n"
+        oi, ni = Index({**BASE, "pkg/m.py": old}), Index({**BASE, "pkg/m.py": new})
+        self.assertEqual(set(), patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", patch))
+
+
+class MockRound3Regressions(unittest.TestCase):
+    """모의고사 3회차에서 찾은 퇴보 — 2회차 뒤 빈 줄·주석 거르기가 끼워 넣은 줄과 새 메서드 규칙까지 건드렸다."""
+
+    def test_insert_below_comment_seeds_function(self):
+        # 주석 바로 아래에 줄을 끼운 수정 — 앞 줄(주석)을 건너뛰고 가장 가까운 코드 줄로 정의를 찾는다(ansible create_file)
+        old = "def create(f):\n    check(f)\n\n    # open editor\n    call(f)\n"
+        patch = "@@ -4,1 +4,2 @@\n     # open editor\n+    old = umask(0o77)\n     call(f)\n"
+        oi = Index({**BASE, "pkg/m.py": old})
+        self.assertEqual({"pkg.m.create"}, patch_seeds(oi, None, "pkg/m.py", "pkg/m.py", patch))
+
+    def test_insert_between_blank_and_comment_seeds_function(self):
+        old = "def edit(f):\n    check(f)\n\n    # decrypt\n    read(f)\n"
+        patch = "@@ -3,0 +4,2 @@\n+    # set umask\n+    old = umask(0o77)\n"
+        oi = Index({**BASE, "pkg/m.py": old})
+        self.assertEqual({"pkg.m.edit"}, patch_seeds(oi, None, "pkg/m.py", "pkg/m.py", patch))
+
+    def test_new_method_already_called_seeds_class(self):
+        # 고치기 전 코드가 이미 부르던 이름의 메서드를 더한 수정(덕 타이핑) — 그 클래스가 시작점(pandas#15155 _reverse_indexer)
+        old = ("class Cat:\n    def a(self):\n        return 1\n\n\n"
+               "def group(values):\n    return values._rev()\n")
+        new = ("class Cat:\n    def a(self):\n        return 1\n\n    def _rev(self):\n        return 2\n\n\n"
+               "def group(values):\n    return values._rev()\n")
+        patch = "@@ -3,0 +4,3 @@\n+\n+    def _rev(self):\n+        return 2\n"
+        oi, ni = Index({**BASE, "pkg/m.py": old}), Index({**BASE, "pkg/m.py": new})
+        self.assertEqual({"pkg.m.Cat"}, patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", patch))

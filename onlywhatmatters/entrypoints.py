@@ -89,6 +89,7 @@ FEATURES = {
     "local_returns": True,     # 지역 변수가 담은 객체를 돌려주는 함수도 객체반환함수(airflow @dag의 with DAG(...) as dag_obj)
     # 값으로 흘러간 함수를 어디의 동적 호출과 잇나(1·2단계 비교용): neighborhood = 값이 오간 모듈과 그 모듈을 import하는 모듈,
     # package = 같은 최상위 패키지 전체
+    "class_attr": True,        # 고친 클래스 속성(필드) → 그 클래스(모의고사 1회차 진짜 누락)
     "dyn_stored_scope": "neighborhood",
     "dyn_near_all": False,     # True면 같은 모듈·클래스의 모든 동적 호출을 모든 정의에 잇는다(비교용)
 }
@@ -279,6 +280,74 @@ def changed_lines(patch):
     return old, new
 
 
+def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True):
+    """수정 diff → 시작점(고치기 전 소스의 정의).
+    - 지우거나 바꾼 줄: 그 줄을 품은 고치기 전 정의
+    - 줄만 추가된 곳: 앞뒤 줄이 **같은 정의 안**일 때만 그 정의. 함수 사이에 새 함수를 넣은 수정에서 앞 함수를 시작점으로
+      잡던 과잉을 막는다(MoreFixes 대조: 우리만 잡은 함수 64개 중 44개, 외부 정답 검증 3단계)
+    - 고친 후 쪽: 추가·변경 줄을 품은 고친 후 정의 중 고치기 전에도 같은 이름이 있는 것. 함수 끝에 줄을 덧붙이거나
+      데코레이터를 붙인 수정은 여기서 잡히므로 위 규칙으로 놓치지 않는다"""
+    deleted, new_lines, pairs = set(), set(), []
+    o = n = None
+    for ln in patch.splitlines():
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", ln)
+        if m:
+            o, n = int(m.group(1)), int(m.group(3))
+            # 줄 수가 0인 쪽의 시작 번호는 "그 줄 뒤에" 끼어든다는 뜻이다(@@ -2,0 +3,4 @@ = 2번 줄 뒤에 추가) → 다음 줄 번호로 맞춘다
+            if m.group(2) == "0":
+                o += 1
+            if m.group(4) == "0":
+                n += 1
+        elif o is not None:
+            if ln.startswith("-"):
+                deleted.add(o)
+                o += 1
+            elif ln.startswith("+"):
+                new_lines.add(n)
+                if not pairs or pairs[-1] != (o - 1, o):
+                    pairs.append((o - 1, o))        # 고치기 전 파일의 o-1번 줄과 o번 줄 사이에 끼어든다
+                n += 1
+            elif not ln.startswith("\\"):
+                o += 1
+                n += 1
+    seeds = set()
+    if old_side:                                 # 새로 추가된 파일은 고치기 전 쪽이 없다(고친 후 쪽 규칙만)
+        seeds |= old_idx.defs_at(old_path, deleted)
+        # 앞뒤 줄이 빈 줄·주석이면 가장 가까운 코드 줄을 본다 — defs_at은 빈 줄·주석을 거르므로, 주석 바로 아래에 끼운
+        # 줄이 어느 정의에도 속하지 않게 되던 퇴보를 막는다(모의고사 3회차: ansible VaultEditor.create_file·edit_file 놓침)
+        blank = old_idx.blank_lines.get(old_path, set())
+        for a, b in pairs:
+            while a > 1 and a in blank:
+                a -= 1
+            while b in blank:
+                b += 1
+            seeds |= old_idx.defs_at(old_path, {max(a, 1)}) & old_idx.defs_at(old_path, {b})
+    if new_idx is not None:
+        for q in new_idx.defs_at(new_path, new_lines):
+            if q in old_idx.defs:
+                seeds.add(q)
+                continue
+            d = new_idx.defs.get(q)
+            if d and d.kind == "variable" and d.parent and d.parent in old_idx.defs and old_idx.defs[d.parent].kind == "class":
+                # 기존 클래스에 새 필드를 더한 수정(pydantic·dataclass에 검증 필드 추가 등) — 필드는 고치기 전에 없지만
+                # 클래스의 동작(객체 생성·검증)이 바뀐다 → 그 클래스를 시작점으로(모의고사 2회차 판정 중 발견: bigflow).
+                # 새 함수·메서드는 넣지 않는다 — 고치기 전 코드가 부르지 않으므로 앞 정의를 잘못 잡던 과잉이 되살아난다
+                seeds.add(d.parent)
+            elif d and d.kind == "method" and d.parent in old_idx.defs and old_idx.defs[d.parent].kind == "class":
+                # 기존 클래스에 부모 메서드를 덮어쓰는 새 메서드를 더한 수정 — 부모 메서드를 부르는 곳이 이 클래스 객체에서는
+                # 새 메서드를 실행한다(모의고사 2회차 판정 중 발견: pandas#51 CategoricalIndex._wrap_joined_index ← Index.join).
+                # 덮어쓴 부모 메서드와 그 클래스를 시작점으로. 특수 메서드(__eq__ 등)는 문법이 부르므로 클래스를 시작점으로.
+                # 덮어쓰지 않는 새 보조 메서드는 넣지 않는다 — 그것을 부르는 기존 메서드가 이미 고친 쪽으로 잡힌다
+                # 덮어쓰지 않는 새 보조 메서드라도 고치기 전 코드가 그 이름을 이미 부르고 있으면(덕 타이핑: values._reverse_indexer())
+                # 그 호출이 이제 이 클래스 객체에서 새 메서드로 간다 → 클래스를 시작점으로(모의고사 3회차: pandas#15155).
+                # 아무도 부르지 않던 이름이면 넣지 않는다 — 그것을 부르는 기존 메서드가 이미 고친 쪽으로 잡힌다
+                name = q.rsplit(".", 1)[-1]
+                parents = [f"{c}.{name}" for c in _ancestors(old_idx, d.parent) if f"{c}.{name}" in old_idx.defs]
+                if parents or (name.startswith("__") and name.endswith("__")) or name in old_idx.attr_names():
+                    seeds |= set(parents) | {d.parent}
+    return seeds
+
+
 def dist_roots(all_paths):
     """배포 폴더 집합. 패키지 안의 일반 모듈 setup.py(예: praisonai/setup.py)는 배포 표시가 아니다 —
     __init__.py가 있는 폴더의 setup.py는 뺀다. pyproject.toml·setup.cfg는 항상 배포 표시로 본다
@@ -302,15 +371,51 @@ def root_of(path, roots):
         d = d.rsplit("/", 1)[0] if "/" in d else ""
 
 
-def module_names(py_paths, all_paths):
+def _source_dir(files, r):
+    """배포 설정이 적은 소스 뿌리 폴더(package_dir={"": "lib"} 등). 없으면 None.
+    ansible·markdown2처럼 lib/ 아래에 패키지를 두는 배포는 이것을 모르면 모듈 이름이 lib.ansible…이 되어
+    사용자 코드의 ansible…과 이름이 맞지 않는다(모의고사 1회차, 큐레이터 기록 이름 못 찾음)."""
+    pre = f"{r}/" if r else ""
+    txt = files.get(pre + "pyproject.toml")
+    if txt:
+        try:
+            pd = tomllib.loads(txt).get("tool", {}).get("setuptools", {}).get("package-dir", {})
+            if isinstance(pd, dict) and isinstance(pd.get(""), str):
+                return pd[""].strip("/") or None
+        except tomllib.TOMLDecodeError:
+            pass
+    cfg = files.get(pre + "setup.cfg")
+    if cfg:
+        m = re.search(r"^package_dir\s*=\s*(?:\n\s+)?=\s*([\w./-]+)", cfg, re.M)
+        if m:
+            return m.group(1).strip("/")
+    src = files.get(pre + "setup.py")
+    if src:
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, ValueError, RecursionError):
+            tree = None
+        for c in (ast.walk(tree) if tree else ()):
+            if isinstance(c, ast.keyword) and c.arg == "package_dir" and isinstance(c.value, ast.Dict):
+                for k, v in zip(c.value.keys, c.value.values):
+                    if isinstance(k, ast.Constant) and k.value == "" and isinstance(v, ast.Constant) and isinstance(v.value, str):
+                        return v.value.strip("/") or None
+    return None
+
+
+def module_names(py_paths, all_paths, src_dirs=None):
     """저장소 안 .py 경로 → 모듈 이름. 가장 가까운 배포 폴더(pyproject 등이 있는 곳)를 시작점으로,
-    그 아래 src/가 있으면 src/ 다음부터 센다. 예: airflow-core/src/airflow/models/dag.py → airflow.models.dag"""
+    배포 설정이 적은 소스 뿌리(package_dir, src_dirs) 또는 src/가 있으면 그 다음부터 센다.
+    예: airflow-core/src/airflow/models/dag.py → airflow.models.dag, lib/ansible/utils/vault.py → ansible.utils.vault"""
     roots = dist_roots(all_paths)
     out = {}
     for path in py_paths:
         base = root_of(path, roots)
         rel = path[len(base) + 1:] if base else path
-        if rel.startswith("src/"):
+        sd = (src_dirs or {}).get(base)
+        if sd and rel.startswith(sd + "/"):
+            rel = rel[len(sd) + 1:]
+        elif rel.startswith("src/"):
             rel = rel[4:]
         parts = rel[:-3].split("/") if rel.endswith(".py") else rel[:-4].split("/")
         if parts[-1] == "__init__":
@@ -453,6 +558,12 @@ class Edge:
 def _is_overload(fn):
     """@overload(@typing.overload) 정의 — 타입 검사용 껍데기라 실행되지 않는다. 실제 정의는 뒤에 따로 있다(airflow dag)."""
     return any((_dotted(x) or "").rsplit(".", 1)[-1] == "overload" for x in fn.decorator_list)
+
+
+def _namespace_call(node):
+    """locals()·globals()·vars() — 이름 공간 전체를 딕셔너리로 넘긴다."""
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("locals", "globals", "vars")
+            and not node.args)
 
 
 def _is_main_guard(s):
@@ -658,6 +769,7 @@ class Index:
         self.trees = {}
         self.stub_returns = {}                  # .pyi에 적힌 반환 타입(정의 qname → 타입 경로)
         self.unparsed = []                      # 문법 오류로 읽지 못한(또는 분석이 멈춘) 모듈 파일 — 그 안의 경로를 놓쳤을 수 있다
+        self.blank_lines = {}
         # 파일 → [(시작 줄, 끝 줄, 정의 qname)]. 같은 이름의 두 번째 정의(if/else·setter·singledispatch `_`)와 데코레이터 줄까지
         # 담는다 — 고친 줄이 어디에 있든 시작점을 잃지 않게(신뢰성 검토 §2-3 5번)
         self.ranges = defaultdict(list)
@@ -672,7 +784,10 @@ class Index:
         roots = dist_roots(all_paths or list(files))
         installed = {r: _installed_names(files, r) for r in roots}
         paths = [p for p in files if p.endswith((".py", ".pyi")) and not _not_installed(p, roots, installed)]
-        names = module_names(paths, all_paths or list(files))
+        names = module_names(paths, all_paths or list(files), {r: _source_dir(files, r) for r in roots})
+        # 모듈 이름을 붙이지 못한 파일(경로에 my-tool·pkg.core처럼 이름이 될 수 없는 폴더가 낌). 색인에서 빠지므로
+        # 수정 커밋이 이 파일을 고쳤다면 시작점을 잃는다 → 조용히 버리지 않고 기록한다(외부 정답 검증 3단계, D-027)
+        self.unnamed = sorted(p for p in paths if p not in names)
         stubs = {}
         for path, mod in names.items():
             try:
@@ -685,10 +800,14 @@ class Index:
                 stubs[mod] = tree
             else:
                 self.trees[mod] = (path, tree, path.endswith("__init__.py"))
+                # 빈 줄·주석만 있는 줄 번호(defs_at이 시작점으로 삼지 않게)
+                self.blank_lines[path] = {i for i, t in enumerate(files[path].splitlines(), 1)
+                                          if not t.strip() or t.lstrip().startswith("#")}
         for mod, (path, tree, is_pkg) in self.trees.items():
             self._collect(mod, path, tree, is_pkg)
         for mod, (path, tree, is_pkg) in self.trees.items():
             self._lazy_tables(mod, tree, is_pkg)
+            self._lazy_attach(mod, tree, is_pkg)
         self._expand_stars()
         for mod, (path, tree, is_pkg) in self.trees.items():
             self._resolve_bases(mod, tree)
@@ -700,6 +819,7 @@ class Index:
         for mod in self.trees:
             self._scan_module(mod)
         self.unparsed = sorted(set(self.unparsed))
+        self._alt_import_edges()
         for v, c in self.alias_of.items():
             # 별칭을 쓰는 곳은 곧 클래스를 쓰는 곳이다 — 클래스 쪽 규칙(객체 생성·등록 등)을 그대로 적용받게 옮겨 붙인다
             self.uses[c].extend(self.uses.get(v, []))
@@ -803,6 +923,43 @@ class Index:
                 if full and attr:
                     self.imports[mod].setdefault(k.value, f"{full}.{attr}")
 
+    def _lazy_attach(self, mod, tree, is_pkg):
+        """lazy_loader.attach(__name__, submodules=[...], submod_attrs={"mod": ["f", ...]}) → 재노출로 등록.
+        __getattr__을 대입으로 만드는 지연 노출이라(scikit-image 등) 이것을 못 보면 공개 이름에서 정의로 가는 길이 끊긴다."""
+        for s in _toplevel(tree.body):
+            value = s.value if isinstance(s, (ast.Assign, ast.AnnAssign)) else None
+            if not (isinstance(value, ast.Call) and (_dotted(value.func) or "").rsplit(".", 1)[-1] == "attach"):
+                continue
+            args = {k.arg: k.value for k in value.keywords if k.arg}
+            pos = value.args[1:]
+            subs = args.get("submodules", pos[0] if pos else None)
+            attrs = args.get("submod_attrs", pos[1] if len(pos) > 1 else None)
+            if isinstance(subs, (ast.List, ast.Tuple, ast.Set)):
+                for e in subs.elts:
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str):
+                        name = e.value.split(".")[0]
+                        self.imports[mod].setdefault(name, _absolute("." + name, mod, is_pkg))
+            if isinstance(attrs, ast.Dict):
+                for k, v in zip(attrs.keys, attrs.values):
+                    if not (isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(v, (ast.List, ast.Tuple, ast.Set))):
+                        continue
+                    full = _absolute("." + k.value, mod, is_pkg)
+                    for e in v.elts:
+                        if full and isinstance(e, ast.Constant) and isinstance(e.value, str):
+                            self.imports[mod].setdefault(e.value, f"{full}.{e.value}")
+
+    def _alt_import_edges(self):
+        """try: from ._speedups import f / except ImportError: from ._pure import f — 실행 환경에 따라 둘 중 하나가 쓰인다.
+        이름은 앞쪽(_speedups.f)으로 풀리므로, 뒤쪽 정의(_pure.f)가 취약하면 앞쪽 정의를 거쳐 그 이름을 쓰는 곳까지 닿게
+        약한 연결로 잇는다(앞쪽을 못 풀 때만 뒤쪽을 쓰던 것을 보완 — 2단계 남은 구멍)."""
+        for mod, names in self.import_alts.items():
+            for name, alts in names.items():
+                primary = self.resolve(self.imports[mod].get(name, ""))
+                for alt in alts:
+                    q = self.resolve(alt)
+                    if q and primary and q != primary:   # 앞쪽을 못 풀면 이름이 이미 뒤쪽으로 풀린다(_resolve_in_scope)
+                        self.uses[q].append(Edge(primary, "alt_import", "call"))
+
     def _lazy_branches(self, mod, is_pkg):
         """__getattr__ 안의 분기형 지연 import → 재노출로 등록(vertexai).
         모양: if name == "Client": m = importlib.import_module("._genai.client", __name__); return getattr(m, name)
@@ -852,7 +1009,13 @@ class Index:
                     if src not in self.trees:
                         continue
                     for name in self._exported(src):
-                        self.imports[mod].setdefault(name, f"{src}.{name}")
+                        target = f"{src}.{name}"
+                        cur = self.imports[mod].setdefault(name, target)
+                        if cur != target and target not in self.import_alts[mod][name]:
+                            # if cntk: from .cntk_backend import * / elif tensorflow: from .tensorflow_backend import *
+                            # — 실행 환경에 따라 어느 쪽 이름이든 쓰인다. 먼저 나온 쪽만 남기면 다른 쪽을 쓰는 곳이 0개가 된다
+                            # (모의고사 2회차 진짜 누락: keras backend). 대체 import로 적어 약한 연결로 잇는다(_alt_import_edges)
+                            self.import_alts[mod][name].append(target)
 
     def _exported(self, mod):
         """별표 import로 내보내는 이름. `__all__ = [...]`에 `__all__ += [...]`·`.extend([...])`·`.append("x")`를 모두 더한다.
@@ -894,8 +1057,11 @@ class Index:
             dotted = _dotted(node)
             q = self._resolve_in_scope(mod, dotted) if dotted else None
             d = self.defs.get(q)
-            if d and d.kind == "variable" and not d.parent and isinstance(getattr(d.node, "value", None), (ast.Name, ast.Attribute)):
-                q = self._resolve_in_scope(d.module, _dotted(d.node.value))   # Base = _RealBase 같은 별칭 변수
+            alias = _dotted(d.node.value) if d and isinstance(getattr(d.node, "value", None), (ast.Name, ast.Attribute)) else None
+            if d and d.kind == "variable" and not d.parent and alias:
+                # Base = _RealBase 같은 별칭 변수. Base = get_dist().Distribution처럼 이름 경로가 아니면 풀지 않는다
+                # (예전엔 여기서 None을 넘겨 색인 전체가 멈췄다 — MoreFixes 대조의 setup.py)
+                q = self._resolve_in_scope(d.module, alias)
                 d = self.defs.get(q)
             return q if d and d.kind == "class" else None
 
@@ -1147,6 +1313,29 @@ class Index:
                 return self.resolve(".".join([c] + rest), _seen)
             return None
         return None
+
+    def _instance_method(self, mod, dotted):
+        """모듈 변수에 담긴 객체의 메서드(converter = Conv() 뒤 converter.to_x) → Conv.to_x. 값으로 넘길 때만 쓴다
+        (register(style, func=converter.to_x)처럼 등록되는 메서드를 놓치지 않게, pypinyin)."""
+        head, _, name = dotted.partition(".")
+        if not name or "." in name:
+            return None
+        var = self.defs.get(f"{mod}.{head}")
+        if not var or var.kind != "variable":
+            return None
+        cache = getattr(self, "_var_class", None)
+        if cache is None:
+            cache = self._var_class = {}
+        if var.qname not in cache:
+            cs = set()
+            tree = self.trees[mod][1] if mod in self.trees else None
+            probe = Def(mod + ".__top__", "function", mod, var.path, 0, 0, node=tree)
+            for s in (tree.body if tree is not None else []):
+                if isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == head for t in s.targets):
+                    cs |= self._value_classes(probe, s.value)
+            cache[var.qname] = next(iter(cs)) if len(cs) == 1 else None
+        cls = cache[var.qname]
+        return self.lookup_attr(cls, name) if cls else None
 
     def lookup_attr(self, cls, name):
         """클래스와 부모 클래스(MRO 순서 근사)에서 name 정의를 찾는다. 메서드가 아니라 self 속성이면 그 속성의 클래스."""
@@ -1459,6 +1648,18 @@ class Index:
         v.visit(node)
 
     # ── 5. 고친 줄 → 정의 ────────────────────────────────
+    def attr_names(self):
+        """코드 안에서 속성으로 부르거나 문자열로 찾는 이름(x.name, getattr(x, "name")) 집합. 처음 부를 때 한 번 모은다."""
+        if getattr(self, "_attr_names", None) is None:
+            self._attr_names = set()
+            for _, tree, _ in self.trees.values():
+                for n in ast.walk(tree):
+                    if isinstance(n, ast.Attribute):
+                        self._attr_names.add(n.attr)
+                    elif isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.isidentifier():
+                        self._attr_names.add(n.value)
+        return self._attr_names
+
     def defs_at(self, path, lines):
         """파일의 줄 번호들 → 그 줄을 품은 가장 안쪽 정의(메서드 > 클래스 > 함수·변수).
         - 데코레이터 줄은 그 정의의 줄이다
@@ -1469,7 +1670,10 @@ class Index:
         rs = self.ranges.get(path, [])
         mod = next((m for m, (p, _, _) in self.trees.items() if p == path), None)
         out = set()
+        blank = self.blank_lines.get(path, set())
         for ln in lines:
+            if ln in blank:
+                continue                         # 빈 줄·주석만 바뀐 줄은 동작을 바꾸지 않는다(설명대로 — 전에는 실제로 걸러지지 않았다)
             hit = [(e - s, q) for s, e, q in rs if s <= ln <= e and q in self.defs]
             if hit:
                 best = min(span for span, _ in hit)
@@ -1557,6 +1761,12 @@ class _RefVisitor(ast.NodeVisitor):
             self.visit(s)
 
     def visit_Call(self, node):
+        f = node.func
+        if (isinstance(f, ast.Attribute) and f.attr in ("format", "format_map") and isinstance(f.value, ast.Constant)
+                and isinstance(f.value.value, str)
+                and (any(k.arg is None and _namespace_call(k.value) for k in node.keywords)
+                     or (f.attr == "format_map" and node.args and _namespace_call(node.args[0])))):
+            self._format_keys(re.findall(r"\{([A-Za-z_]\w*)", f.value.value))   # "{host}".format(**locals())
         fname = node.func.id if isinstance(node.func, ast.Name) else None
         if fname in ("isinstance", "issubclass") and fname not in self.local_names:
             if node.args:
@@ -1629,7 +1839,7 @@ class _RefVisitor(ast.NodeVisitor):
             d = _dotted(a)
             if not d or d.split(".")[0] in self.local_names:
                 continue
-            q = idx._resolve_in_scope(self.mod, d, self.local_imports)
+            q = idx._resolve_in_scope(self.mod, d, self.local_imports) or idx._instance_method(self.mod, d)
             if q and idx.defs[q].kind in ("function", "method"):
                 idx.stored_into[q].add(idx.defs[target].module)
 
@@ -1951,7 +2161,20 @@ class _RefVisitor(ast.NodeVisitor):
             for v in (node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]):   # fmt % x(형식이 변수여도)
                 self._dunder("__str__", v)       # "%s" % x
                 self._dunder("__repr__", v)
+            if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str) and _namespace_call(node.right):
+                self._format_keys(re.findall(r"%\(([A-Za-z_]\w*)\)", node.left.value))
         self.generic_visit(node)
+
+    def _format_keys(self, keys):
+        """"%(IPv6address)s" % locals()·"{host}".format(**globals()) — 문자열 안의 이름으로 변수를 읽는다.
+        소스에 이름이 그대로 적혀 있으므로 그 이름을 쓰는 곳으로 잇는다(모의고사 1회차 진짜 누락: oauthlib uri_validate)."""
+        for k in dict.fromkeys(keys):
+            if k in self.local_names:
+                continue                         # 함수 지역 변수 — 패키지 정의가 아니다
+            q = None
+            if self.cls and self.root is None and f"{self.cls}.{k}" in self.idx.defs:
+                q = f"{self.cls}.{k}"
+            self.idx._link(q or self.idx._resolve_in_scope(self.mod, k, self.local_imports), self.user, "resolved", "ref")
 
     def visit_AugAssign(self, node):
         n = BINOP_DUNDER.get(type(node.op))
@@ -2096,6 +2319,11 @@ class _RefVisitor(ast.NodeVisitor):
                         idx._link(idx.lookup_attr(dc, "__get__"), self.user, "resolved")
                         idx._link(idx.lookup_attr(dc, "__set__"), self.user, "resolved")
             m = idx.lookup_attr(cur, a) if cur else None
+            if (overrides and (i == 0 or FEATURES["types"]) and cur and idx.defs.get(cur) and idx.defs[cur].kind == "class"
+                    and (not m or (m in idx.defs and idx.defs[m].kind == "class"))):
+                # 부모는 self.spec = ...(인스턴스 속성, 타입 표시면 그 클래스로 풀림)인데
+                # 하위 클래스가 같은 이름 property·메서드로 덮어쓴 경우(pluggy _SubsetHookCaller.spec)
+                self._overrides(cur, a)
             if not m:
                 if cur and idx.defs.get(cur) and idx.defs[cur].kind == "class":
                     # 색인에 없는 속성은 __init__에서 만든 인스턴스 속성일 수도 있어(그러면 __getattr__는 안 돈다) 약한 연결.
@@ -2122,15 +2350,18 @@ class _RefVisitor(ast.NodeVisitor):
                 cur = m                         # self 속성의 클래스(attr_types)로 이어 간다
 
     def _overrides(self, cls, name):
-        """self.m()은 하위 클래스가 덮어쓴 m일 수도 있다 → 하위 클래스의 m도 확정으로 잇는다."""
+        """self.m()은 하위 클래스가 덮어쓴 m일 수도 있다 → 하위 클래스의 m도 확정으로 잇는다.
+        하위 클래스가 직접 정의하지 않아도, 함께 상속한 다른 부모(믹스인)의 m이 먼저 올 수 있다
+        (class Identifier(NameAliasMixin, TokenList)에서 TokenList 메서드의 self.get_alias() → NameAliasMixin.get_alias, sqlparse)."""
         seen, q = set(), deque(self.idx.subclasses.get(cls, []))
         while q:
             c = q.popleft()
             if c in seen:
                 continue
             seen.add(c)
-            if f"{c}.{name}" in self.idx.defs:
-                self.idx._link(f"{c}.{name}", self.user, "resolved")
+            m = f"{c}.{name}" if f"{c}.{name}" in self.idx.defs else self.idx.lookup_attr(c, name)
+            if m and m in self.idx.defs and self.idx.defs[m].kind in ("function", "method"):
+                self.idx._link(m, self.user, "resolved")
             q.extend(self.idx.subclasses.get(c, []))
 
     def visit_Constant(self, node):
@@ -2166,7 +2397,8 @@ def _edge_label(e):
     if e.kind == "resolved":
         return {"call": "호출", "import": "import 실행"}.get(e.how, "등록·참조")
     return ({"guess": "추정", "string": "문자열경로", "string_name": "문자열이름", "annotation": "타입표시",
-             "import_ref": "import 참조", "patch": "덮어쓰기"}.get(e.kind, e.kind) + f"({e.fanout})")
+             "import_ref": "import 참조", "patch": "덮어쓰기",
+             "alt_import": "대체import"}.get(e.kind, e.kind) + f"({e.fanout})")
 
 
 # 이름이 같다는 것만으로 이은 연결의 표시 — 같은 이름 정의가 둘 이상이면 우연일 수 있다(우연 의심 판별)
@@ -2237,6 +2469,10 @@ def _steps(idx, cur, seeds, max_fanout):
         for attr in idx.reads.get(cur, ()):
             for c in _class_family(idx, d.parent):
                 out += [(w, False, "데이터흐름") for w in idx.writes.get(c, {}).get(attr, ()) if w != cur]
+    if FEATURES["class_attr"] and d.kind == "variable" and d.parent and idx.defs.get(d.parent, Def("", "", "", "", 0, 0)).kind == "class":
+        # 클래스 속성(필드·클래스 변수)을 고쳤다 — 클래스를 정의할 때 실행되고, pydantic·dataclass 필드는 객체를 만들 때
+        # 검증·초기화에 쓰인다 → 메서드처럼 그 클래스로 잇는다(모의고사 1회차 진짜 누락: fides ExperienceConfigSchema 필드)
+        out.append((d.parent, True, "클래스속성→클래스"))
     if d.kind == "class":
         out += [(s, True, "하위클래스") for s in idx.subclasses.get(cur, ())]
         out += [(f, True, "객체반환함수") for f in _factories(idx, cur)]
@@ -2345,7 +2581,9 @@ def trace(idx, seeds, max_fanout=None):
             nexts = [n for n, _ in steps]
             # 막힌 곳: 비공개 정의인데 부르는 곳이 없다(메서드 → 자기 클래스 연결은 부르는 곳이 아니다 —
             # 클래스가 공개여도 사용자는 비공개 메서드를 직접 부르지 않는다)
-            callers = [n for n in nexts if not (d.kind == "method" and n == d.parent)]
+            # 클래스 속성 → 자기 클래스 연결(class_attr)도 같다 — 이것 때문에 막힌 곳 판정이 꺼지면 같은 클래스의 동적 호출
+            # (self.sim_func(...))로 잇던 길을 잃는다(모의고사 2회차 준비 중 textdistance 보류 예제에서 확인)
+            callers = [n for n in nexts if not (d.kind in ("method", "variable") and d.parent and n == d.parent)]
             if only_strong is not True and d.kind != "module":
                 # 동적 호출 — 신뢰성 검토 §2-3 2번
                 # - 이름으로 찾는 호출(globals()[이름], getattr(self, 이름))은 같은 모듈·클래스의 어떤 정의든 부를 수 있다 → 모든 정의에 잇는다
@@ -2403,6 +2641,10 @@ def _dynamic_near(idx, q, names_only=False):
                 cache[("module", xd.module)].append(x)     # 모듈 수준 함수는 그 모듈 전체로
         setattr(idx, key, cache)
     out = list(cache.get(scope, ())) if d.parent else []
+    if d.parent:
+        # 부모 클래스 메서드의 getattr(self, 'visit_%s' % 종류)는 자식 클래스가 정의한 메서드를 부른다(jmespath Visitor.visit)
+        for anc in _ancestors(idx, d.parent):
+            out += cache.get(anc, ())
     out += cache.get(("module", d.module), ())
     return [x for x in dict.fromkeys(out) if x != q]
 
@@ -2446,6 +2688,9 @@ def _public_path(q):
     return all(not p.startswith("_") for p in q.split("."))
 
 
+ALIAS_PATHS_PER_MODULE = 50
+
+
 def aliases(idx):
     """정의 qname → 공개 재노출 경로 집합. 예: gradio.blocks.Blocks → {gradio.Blocks}.
     __init__ 등에서 `from .blocks import Blocks`로 다시 내보낸 이름을 모은다. 비공개 모듈이 공개 경로로
@@ -2455,12 +2700,18 @@ def aliases(idx):
         return cached
     out = defaultdict(set)
     seen = set()
-    q = deque((m, m) for m in list(idx.trees) if _public_path(m))   # (공개 경로, 실제 모듈)
+    per_mod = defaultdict(int)
+    # (공개 경로, 실제 모듈, 거쳐 온 모듈들). 비공개 모듈끼리 서로 다시 내보내면(jax: A가 B를, B가 A를) 경로가
+    # jax.numpy.lax.numpy.lax…처럼 끝없이 길어지고, 경로마다 모듈의 모든 이름을 복사해 메모리가 수십 GB로 터졌다
+    # (모의고사 1회차 jax#8634 MemoryError). 거쳐 온 모듈은 다시 들어가지 않고, 모듈 하나당 공개 경로는 짧은 것부터
+    # ALIAS_PATHS_PER_MODULE개까지만 둔다 — 사용자가 실제로 적는 경로는 짧은 쪽이다
+    q = deque((m, m, (m,)) for m in list(idx.trees) if _public_path(m))
     while q:
-        ppath, mod = q.popleft()
-        if (ppath, mod) in seen or len(seen) > 200000:
+        ppath, mod, chain = q.popleft()
+        if (ppath, mod) in seen or len(seen) > 200000 or per_mod[mod] >= ALIAS_PATHS_PER_MODULE:
             continue
         seen.add((ppath, mod))
+        per_mod[mod] += 1
         if ppath != mod:                       # 공개 경로로 다시 노출된 비공개 모듈 — 그 모듈의 자기 정의도 공개
             for m in idx.members.get(mod, []):
                 short = m.rsplit(".", 1)[-1]
@@ -2474,8 +2725,8 @@ def aliases(idx):
                 continue
             alias = f"{ppath}.{name}"
             if idx.defs[t].kind == "module":
-                if not _public_path(t):
-                    q.append((alias, t))
+                if not _public_path(t) and t not in chain:
+                    q.append((alias, t, chain + (t,)))
             elif t != alias:
                 out[t].add(alias)
     idx._alias_cache = out
