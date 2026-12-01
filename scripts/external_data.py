@@ -407,8 +407,48 @@ def status():
             print(f"  {name:20s} {v['split']:32s} {v.get('count', v.get('files', '')):>5}")
 
 
+def export_mock():
+    """봉인 폴더 안에 함께 든 모의고사 몫만 봉인 밖(splits/mock)으로 꺼낸다(12/1 사용자 승인).
+    0단계에서 BugsInPy·Jarvis 원본을 통째로 봉인해 모의고사 몫의 상세 정보까지 갇혔다. 예비·본시험 몫은 읽지 않고,
+    출력은 건수만 남긴다.
+    - BugsInPy: splits/mock/bugsinpy_mock.json의 (프로젝트, 버그 번호)만 — project.info·bug.info·run_test.sh 글자 그대로
+    - Jarvis: 작은 예제 중 PyCG 작은 예제와 내용이 다른 사례(신규)만 — 큰 예제(macro, 본시험)는 건드리지 않는다"""
+    out = []
+    root = SEALED / "bugsinpy_all" / "projects"
+    for x in json.loads((SPLITS / "mock" / "bugsinpy_mock.json").read_text(encoding="utf-8")):
+        proj, bug = root / x["project"], root / x["project"] / "bugs" / str(x["bug"])
+        item = {**x}
+        for name, path in (("project.info", proj / "project.info"), ("bug.info", bug / "bug.info"), ("run_test.sh", bug / "run_test.sh")):
+            item[name] = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+        out.append(item)
+    M = {"bugsinpy_mock_detail": write_split("bugsinpy_mock_detail", "mock", out)}
+    print(f"BugsInPy 모의고사 몫 {len(out)}건 → splits/mock/bugsinpy_mock_detail.json "
+          f"(bug.info 없음 {sum(1 for i in out if not i['bug.info'])})")
+
+    def key(d):
+        return tuple(sorted((q.relative_to(d).as_posix(), q.read_text(encoding="utf-8", errors="replace").strip()) for q in d.rglob("*.py")))
+    pycg = {key(cg.parent) for cg in (RAW / "pycg" / "evaluation" / "micro-benchmark" / "snippets").rglob("callgraph.json")}
+    jroot = SEALED / "jarvis_all"
+    micro = [cg.parent for cg in jroot.rglob("callgraph.json") if "macro" not in cg.relative_to(jroot).as_posix().lower()]
+    dest = SPLITS / "mock" / "jarvis_micro_new"
+    n = 0
+    for d in micro:
+        if key(d) in pycg:
+            continue
+        rel = d.relative_to(jroot)
+        for q in list(d.rglob("*.py")) + [d / "callgraph.json"]:
+            t = dest / rel / q.relative_to(d)
+            t.parent.mkdir(parents=True, exist_ok=True)
+            t.write_bytes(q.read_bytes())
+        n += 1
+    print(f"Jarvis 작은 예제 {len(micro)}개 중 PyCG와 내용이 다른 신규 {n}개 → splits/mock/jarvis_micro_new/")
+
+
 def main():
     args = sys.argv[1:]
+    if args and args[0] == "export-mock":
+        export_mock()
+        return
     if not args or args[0] not in ("fetch", "split", "status"):
         print(__doc__)
         return
