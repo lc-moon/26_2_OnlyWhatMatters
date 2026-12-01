@@ -38,6 +38,11 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── measure_entrypoints.py 진입점 코드 추적의 재현율을 정답 20건으로 측정 (LLM 없음)
 │   ├── external_data.py     외부 정답 자료 받기·나누기·봉인(D-024, 자료는 ~/owm-external/)
 │   ├── bench_callgraph.py   호출 관계 벤치마크(PyCG 형식)로 놓친 연결·지어낸 강한 연결 측정(D-025)
+│   ├── bench_macro.py       PyCG 큰 예제 개발 배치 40개 받기(고정 커밋, 실행 안 함)·채점(D-024 2단계)
+│   ├── old_versions.py      정답 20건을 약 1년 전 취약 버전 소스로 추적해 시작점·정답이 남는지 확인(3단계, D-027)
+│   ├── morefixes_diff.py    MoreFixes 덤프에서 파이썬 수정 커밋을 뽑아 "고친 줄 → 정의"를 대조(3단계 차등 시험)
+│   ├── mock_exam.py         4단계 모의고사: 새 CVE·PatchEval·큐레이터 기록·PyBugHive로 누락 의심을 모음(엔진은 안 고침)
+│   ├── judge_gemini.py      모의고사 판정을 다른 회사 LLM(Gemini)으로 한 번 더 — 공개 소스만 보냄, 무료 한도로 접음(D-029)
 │   └── survey_dep_files.py  GitHub 파이썬 저장소 200개의 의존성 파일 형식·버전 고정 실측
 ├── eval/                    정답 데이터 — 사람이 채운다. 작성 규칙은 eval/README.md
 │   └── candidates.csv
