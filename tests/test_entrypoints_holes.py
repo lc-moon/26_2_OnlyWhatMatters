@@ -339,7 +339,8 @@ class MacroBenchmarkHoles(unittest.TestCase):
         src = ("class NameAliasMixin:\n    def get_alias(self):\n        return 1\n\n\n"
                "class TokenList:\n    def get_alias(self):\n        return None\n\n    def get_name(self):\n        return self.get_alias()\n\n\n"
                "class Identifier(NameAliasMixin, TokenList):\n    pass\n")
-        self.assertTrue(self.reached({"pkg/m.py": src}, "pkg.m.NameAliasMixin.get_alias", "pkg.m.TokenList.get_name")[1])
+        # 하위 클래스 쪽 메서드로 가는 연결(재정의)은 5단계에서 판단 불가로 내렸다 — 닿기만 하면 된다
+        self.assertTrue(self.reached({"pkg/m.py": src}, "pkg.m.NameAliasMixin.get_alias", "pkg.m.TokenList.get_name")[0])
 
     def test_instance_attribute_overridden_by_subclass_property(self):
         # 부모는 self.spec: HookSpec | None = None, 자식은 같은 이름 property(pluggy)
@@ -535,3 +536,13 @@ class MockRound3Regressions(unittest.TestCase):
         patch = "@@ -3,0 +4,3 @@\n+\n+    def _rev(self):\n+        return 2\n"
         oi, ni = Index({**BASE, "pkg/m.py": old}), Index({**BASE, "pkg/m.py": new})
         self.assertEqual({"pkg.m.Cat"}, patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", patch))
+
+
+
+class PlainSubmoduleImport(unittest.TestCase):
+    def test_import_dotted_without_alias_runs_submodule(self):
+        # import pkg.boot는 이름 pkg만 묶지만 pkg.boot의 최상위 코드를 실행한다(5단계 중 발견한 누락)
+        idx = Index({**BASE, "pkg/boot.py": "from pkg.m import vuln\nvuln()\n", "pkg/m.py": "def vuln():\n    return 1\n",
+                     "pkg/api.py": "import pkg.boot\n"})
+        t = trace(idx, ["pkg.m.vuln"])
+        self.assertIn("pkg.api", t.strong)

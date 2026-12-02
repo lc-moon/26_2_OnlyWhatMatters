@@ -2,8 +2,21 @@
 
 import unittest
 
+from onlywhatmatters import entrypoints
 from onlywhatmatters.entrypoints import (Index, _installed_names, aliases, changed_lines, entry_points, is_skipped,
                                          module_names, public_names, select_files, trace)
+
+_saved = {}
+
+
+def setUpModule():
+    # 이 파일은 연결을 찾는 방식 자체를 본다 — 등급을 낮추는 5단계 규칙은 끄고 돈다(규칙별 시험은 test_entrypoints_grades.py)
+    _saved.update({k: entrypoints.FEATURES[k] for k in entrypoints.STEP5_RULES})
+    entrypoints.FEATURES.update({k: False for k in entrypoints.STEP5_RULES})
+
+
+def tearDownModule():
+    entrypoints.FEATURES.update(_saved)
 
 CORE = '''\
 from . import util

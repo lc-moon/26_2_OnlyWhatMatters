@@ -92,7 +92,32 @@ FEATURES = {
     "class_attr": True,        # 고친 클래스 속성(필드) → 그 클래스(모의고사 1회차 진짜 누락)
     "dyn_stored_scope": "neighborhood",
     "dyn_near_all": False,     # True면 같은 모듈·클래스의 모든 동적 호출을 모든 정의에 잇는다(비교용)
+    # 5단계(즉시 조치 다듬기) — 지우지 않고 약한 연결(판단 불가)로 내리기만 한다. 후보 전체는 그대로라 누락이 늘지 않는다
+    "factory_needs_ctor": True,   # 보통 메서드로만 닿은 클래스의 객체반환함수는 약한 연결(객체를 받기만 해서는 그 메서드가 실행되지 않음)
+    "override_weak": True,        # self.m()이 하위 클래스의 m으로 가는 연결은 약한 연결(어느 하위 클래스 객체인지는 실행 때 정해짐)
+    "class_reg_needs_ctor": True,   # 보통 메서드로만 닿은 클래스를 인자로 넘기는 것(클래스 등록)은 약한 연결 — 받은 쪽이 객체를 만들어도
+                                    # 그 메서드를 부를지는 모른다. 생성자로 닿은 클래스면 객체를 만드는 것만으로 실행되므로 그대로 강함
+    "ref_weak": True,             # 함수를 값으로 참조만 함(인자로 넘기지 않음 — 표에 넣기·데코레이터 등록·감싸기)은 약한 연결.
+                                  # property 읽기·변수 읽기·순수 별칭(x = f)은 실행·사용이라 제외
+    "arg_weak": False,            # 함수를 다른 호출의 인자로 넘김(콜백 등록)은 약한 연결 — 받은 쪽이 언제 부를지 모른다
+    "nested_weak": True,          # 안쪽 함수 몸통의 호출은 약한 연결 — 바깥 함수가 그 안쪽 함수를 직접 부르지 않으면(콜백·라우트로 넘김) 실행이 확실하지 않다
+    "method_class_weak": True,    # 보통 메서드 → 그 클래스는 약한 연결 — 클래스를 쓰기만 해서는 그 메서드가 실행되지 않는다(사용자 단계에서 메서드 이름과 대조)
+    "func_import_weak": True,     # 함수 안의 import → 그 모듈 최상위 코드는 약한 연결 — 보통 이미 import돼 다시 실행되지 않는다(모듈 자체는 "import만 해도" 후보로 남음)
+    "type_checking_weak": True,   # `if TYPE_CHECKING:` 안의 import는 약한 연결 — 실행 중에는 돌지 않는다
+    "route_strong": True,         # 웹 라우트 등록(@router.get·@app.route 등)은 강한 연결로 둔다 — 서버를 띄우면 외부 요청 하나로
+                                  # 처리 함수가 실행된다. 끄면 다른 데코레이터 등록과 같이 "값으로 참조"(ref_weak 대상)
+    "framework_entry": True,      # 객체를 넘겨받은 쪽이 부르는 __call__(미들웨어·처리기)은 생성자처럼 다룬다 —
+                                  # 메서드→클래스·클래스 등록·객체반환함수를 강하게
+    "returned_closure": False,    # 바깥 함수가 돌려주는 안쪽 함수(return loader·데코레이터의 wrapper)는 안쪽 함수 규칙에서 뺀다.
+                                  # 꺼 둠: 바깥 함수는 안쪽 함수를 만들어 돌려줄 뿐 부르지 않는다 — 감사에서 늘어난 7개 모두 과대(D-030)
+    "test_weak": True,            # 시험·예제 파일의 정의로 가는 연결은 약한 연결 — 사용자가 가져다 쓰는 공개 이름이 아니다(빼지 않고 판단 불가로)
 }
+# 5단계 규칙 스위치 전체(시험에서 한꺼번에 끄고 하나씩 켜 보는 데 쓴다)
+STEP5_RULES = ("factory_needs_ctor", "override_weak", "class_reg_needs_ctor", "ref_weak", "arg_weak", "nested_weak",
+               "method_class_weak", "func_import_weak", "type_checking_weak", "test_weak", "route_strong", "framework_entry", "returned_closure")
+# 웹 라우트를 등록하는 데코레이터 메서드 이름(FastAPI·Starlette·Flask·Sanic·aiohttp 등에서 흔한 것)
+ROUTE_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace", "route", "api_route",
+                 "websocket", "websocket_route"}
 # 속성 값을 바꾸는 메서드 — self.x.append(...)는 self.x에 "쓰기"로 본다(데이터 흐름 추정)
 MUTATORS = {"append", "extend", "insert", "add", "update", "setdefault", "__setitem__", "appendleft", "put"}
 
@@ -546,12 +571,15 @@ class Def:
 class Edge:
     user: str          # 쓰는 쪽 정의
     kind: str          # resolved / guess / string / string_name / annotation(실행될 수 있는 타입 표시) / dynamic
-    how: str = "call"  # call(호출) / arg(다른 호출의 인자로 넘김) / ref(그 밖에 값으로 씀)
+    how: str = "call"  # call(호출) / arg(다른 호출의 인자로 넘김) / ref(그 밖에 값으로 씀) / override(self.m()이 닿는 하위 클래스의 m)
     fanout: int = 1    # 추정 연결이 같은 이름의 정의 몇 개와 이어졌나(클수록 잡음)
+    nested: bool = False  # 바깥 함수가 직접 부르지 않는 안쪽 함수(콜백·라우트) 몸통에서 나온 연결
 
     def strong(self, target_kind):
         """강한 연결인가: 확정 호출, import(모듈 최상위 코드를 실행), 또는 함수·메서드를 값으로 넘기는 등록.
         클래스를 값으로 넘기는 것은 약하다."""
+        if (self.how == "override" and FEATURES["override_weak"]) or (self.nested and FEATURES["nested_weak"]):
+            return False
         return self.kind == "resolved" and (self.how in ("call", "import") or target_kind in ("function", "method", "variable"))
 
 
@@ -751,6 +779,7 @@ class Index:
     def __init__(self, files, all_paths=None):
         """files: {저장소 상대 경로: 소스 문자열}. all_paths: 배포 폴더 판별용 전체 경로(없으면 files 키)."""
         self.defs = {}
+        self._nested = 0                        # 안쪽 함수 몸통을 읽는 중인가(0보다 크면 그 동안 생긴 연결에 nested 표시)
         self.by_short = defaultdict(list)       # 짧은 이름 → [qname]
         self.members = defaultdict(list)        # 모듈 → [최상위 정의 qname]
         self.imports = defaultdict(dict)        # 모듈 → {이름: 경로}
@@ -1418,7 +1447,7 @@ class Index:
 
     def _link(self, target, user, kind, how="call", fanout=1):
         if target and target != user and target in self.defs:
-            self.uses[target].append(Edge(user, kind, how, fanout))
+            self.uses[target].append(Edge(user, kind, how, fanout, self._nested > 0))
 
     def _module_refs(self):
         """모듈 → 그 모듈이 import하는 패키지 안 모듈들(함수 안 import 포함). 근거 있는 추정 판별용."""
@@ -1459,13 +1488,29 @@ class Index:
     def _import_edges(self, stmt, mod, user):
         """import 문 → 그 문장이 실행하는 모듈들(가져오는 모듈과 그 상위 패키지의 __init__)을 user가 쓰는 것으로 잇는다.
         import는 그 모듈의 최상위 코드를 실행한다 — 최상위 코드가 취약 함수를 부르면 import만 해도 실행된다(신뢰성 검토 §2-3 3번)."""
-        for target in _import_targets(stmt, mod, self.trees[mod][2]).values():
+        # `import a.b`(별칭 없음)는 이름 a만 묶지만 a.b의 최상위 코드도 실행한다 — 묶는 이름이 아니라 전체 경로로 잇는다(5단계 중 발견한 누락)
+        targets = ([a.name for a in stmt.names] if isinstance(stmt, ast.Import)
+                   else _import_targets(stmt, mod, self.trees[mod][2]).values())
+        how = "type_import" if FEATURES["type_checking_weak"] and id(stmt) in self._type_checking_imports(mod) else "import"
+        for target in targets:
             for t in (target if isinstance(target, list) else [target]):
                 parts = t.split(".")
                 for i in range(1, len(parts) + 1):
                     m = ".".join(parts[:i])
                     if m in self.trees and m != user:
-                        self._link(m, user, "resolved", "import")
+                        self._link(m, user, "resolved", how)
+
+    def _type_checking_imports(self, mod):
+        """`if TYPE_CHECKING:` 안의 import 문(node id) — 타입 검사기만 읽고 실행 중에는 돌지 않는다."""
+        cache = self.__dict__.setdefault("_tc_cache", {})
+        if mod not in cache:
+            ids = set()
+            for n in ast.walk(self.trees[mod][1]):
+                if isinstance(n, ast.If) and (_dotted(n.test) or "").rsplit(".", 1)[-1] == "TYPE_CHECKING":
+                    for b in n.body:
+                        ids |= {id(x) for x in ast.walk(b) if isinstance(x, (ast.Import, ast.ImportFrom))}
+            cache[mod] = ids
+        return cache[mod]
 
     def _scan_module(self, mod):
         """모듈 최상위 문장을 읽는다. 문장 하나를 읽다 멈추면(깊이가 너무 깊은 식 등) 그 파일을 읽지 못한 파일로 남기고
@@ -1589,7 +1634,7 @@ class Index:
             recv = self._resolve_in_scope(mod, dotted.rsplit(".", 1)[0])
             # 함수에 등록(@process.register(int) — singledispatch): 그 함수를 부르면 인자 종류에 따라 등록된 함수가 실행된다
             if recv and self.defs[recv].kind in ("variable", "class", "function", "method"):
-                self._link(q, recv, "resolved", "ref")
+                self._link(q, recv, "resolved", "route" if _is_route_decorator(dec) else "ref")
 
     def _scan(self, mod, user, node, cls, calls_only=False, as_call=False):
         is_func = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -1720,12 +1765,25 @@ class _RefVisitor(ast.NodeVisitor):
             self.visit(x)
         if outer:
             self.local_names, self.local_types = saved
+            # 이 함수 안에서 이름으로 직접 부르는 것 — 안쪽 함수가 여기 있으면 그 몸통은 실제로 실행된다
+            # 다른 안쪽 함수 몸통의 호출은 세지 않는다(gradio create_app: 라우트 함수 안의 `await file(...)`)
+            self.direct_called = {n.func.id for n in _walk_own_body(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+            if FEATURES["returned_closure"]:
+                # 돌려주는 안쪽 함수는 받은 쪽이 부르려고 만든 것이다(werkzeug get_package_loader의 loader, 데코레이터의 wrapper)
+                self.direct_called |= {n.value.id for n in _walk_own_body(node) if isinstance(n, ast.Return) and isinstance(n.value, ast.Name)}
         a = node.args
         for arg in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
             if arg.annotation is not None:
                 self._annotation(arg.annotation)
-        for s in node.body:
-            self.visit(s)
+        # 라우트로 등록한 안쪽 함수는 바깥 함수가 앱을 만들면 요청으로 실행된다(gradio create_app의 /file= 처리 함수)
+        inner = (not outer and node.name not in getattr(self, "direct_called", ())
+                 and not any(_is_route_decorator(x) for x in node.decorator_list))
+        self.idx._nested += inner               # 콜백·라우트로 넘겨지는 안쪽 함수 — 몸통의 연결에 표시(nested_weak)
+        try:
+            for s in node.body:
+                self.visit(s)
+        finally:
+            self.idx._nested -= inner
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -2361,7 +2419,7 @@ class _RefVisitor(ast.NodeVisitor):
             seen.add(c)
             m = f"{c}.{name}" if f"{c}.{name}" in self.idx.defs else self.idx.lookup_attr(c, name)
             if m and m in self.idx.defs and self.idx.defs[m].kind in ("function", "method"):
-                self.idx._link(m, self.user, "resolved")
+                self.idx._link(m, self.user, "resolved", "override")   # 강도는 호출과 같다(Edge.strong) — 연결 종류만 구분
             q.extend(self.idx.subclasses.get(c, []))
 
     def visit_Constant(self, node):
@@ -2395,7 +2453,8 @@ class Trace:
 
 def _edge_label(e):
     if e.kind == "resolved":
-        return {"call": "호출", "import": "import 실행"}.get(e.how, "등록·참조")
+        return {"call": "호출", "import": "import 실행", "override": "재정의", "arg": "인자로 넘김",
+                "type_import": "TYPE_CHECKING import", "route": "라우트 등록"}.get(e.how, "값으로 참조")
     return ({"guess": "추정", "string": "문자열경로", "string_name": "문자열이름", "annotation": "타입표시",
              "import_ref": "import 참조", "patch": "덮어쓰기",
              "alt_import": "대체import"}.get(e.kind, e.kind) + f"({e.fanout})")
@@ -2430,7 +2489,7 @@ def _steps(idx, cur, seeds, max_fanout):
             # 곧 호출이므로 강한 연결(아래 메서드 처리)
             if FEATURES["class_arg"] and e.kind == "resolved" and e.how == "arg":
                 # 클래스를 다른 호출에 넘기는 것은 등록이다 — 프레임워크가 객체를 만들어 부른다(mcp-atlassian Middleware)
-                out.append((e.user, True, "클래스 등록"))
+                out.append((e.user, not _nested_weak(e), "클래스 등록"))
             else:
                 out.append((e.user, False, "객체흐름" if e.kind == "resolved" else _edge_label(e)))
             continue
@@ -2440,7 +2499,19 @@ def _steps(idx, cur, seeds, max_fanout):
             # 다른 호출에 넘기면(uvicorn.run(app)) 객체가 일을 하므로 강한 연결(how == "arg"). 데이터 변수(BLOCKLIST)는 그대로 강함
             out.append((e.user, False, "객체흐름"))
             continue
-        out.append((e.user, e.strong(d.kind), _edge_label(e)))
+        strong = e.strong(d.kind)
+        if strong and e.kind == "resolved":
+            u = idx.defs.get(e.user)
+            if FEATURES["func_import_weak"] and e.how == "import" and u and u.kind != "module":
+                strong = False
+            elif (FEATURES["ref_weak"] and e.how == "ref" and d.kind in ("function", "method") and not _is_property(d)
+                  and not (u and u.kind == "variable" and isinstance(getattr(u.node, "value", None), (ast.Name, ast.Attribute)))):
+                # 함수를 표·목록에 담거나 데코레이터로 등록만 함 → 약한 연결. 변수 읽기(고친 것이 데이터)와
+                # 순수 별칭(crawl_web = web_crawl — 별칭을 부르면 그 함수가 실행됨)은 그대로 강함
+                strong = False
+            elif FEATURES["arg_weak"] and e.how == "arg" and d.kind in ("function", "method"):
+                strong = False
+        out.append((e.user, strong, _edge_label(e)))
     if d.kind == "method" and d.qname.rsplit(".", 1)[-1] in idx.dunder_users:
         name = d.qname.rsplit(".", 1)[-1]
         fan = idx.dunder_fanout(name)
@@ -2451,7 +2522,7 @@ def _steps(idx, cur, seeds, max_fanout):
         for t in _meta_classes(idx, d.parent):
             # 메타클래스의 __call__은 그 메타클래스를 쓰는 클래스로 객체를 만들 때, __new__·__init__은 클래스를 정의할 때 실행된다
             if name == "__call__":
-                out += [(e.user, True, "메타클래스 호출") for e in idx.uses.get(t, []) if e.kind == "resolved" and e.how == "call"]
+                out += [(e.user, not _nested_weak(e), "메타클래스 호출") for e in idx.uses.get(t, []) if e.kind == "resolved" and e.how == "call"]
             elif name in ("__new__", "__init__", "__prepare__"):
                 out += [(t, True, "메타클래스 생성"), (idx.defs[t].module, True, "메타클래스 생성")]
         if name in CONSTRUCTORS:
@@ -2461,9 +2532,11 @@ def _steps(idx, cur, seeds, max_fanout):
         if name == "__init_subclass__":         # 하위 클래스를 정의할 때(import 때) 실행된다
             for s in _descendants(idx, d.parent):
                 out += [(s, True, "하위클래스 정의"), (idx.defs[s].module, True, "하위클래스 정의")]
-        out.append((d.parent, True, "메서드→클래스"))   # 사용자는 클래스로 객체를 만들어 메서드를 부른다
+        # 사용자는 클래스로 객체를 만들어 메서드를 부른다. 클래스를 쓰기만 해서는 보통 메서드가 실행되지 않으므로 method_class_weak면
+        # 약한 연결(생성자는 객체를 만들 때 실행되므로 그대로 강함). 메서드를 부르는 곳은 메서드로 직접 이어져 있어 잃지 않는다
+        out.append((d.parent, not (FEATURES["method_class_weak"] and not _ctor_like(idx, cur)), "메서드→클래스"))
         if cur.rsplit(".", 1)[-1] in CONSTRUCTORS:
-            out += [(e.user, True, "생성자→객체생성") for e in idx.uses.get(d.parent, []) if e.kind == "resolved" and e.how == "call"]
+            out += [(e.user, not _nested_weak(e), "생성자→객체생성") for e in idx.uses.get(d.parent, []) if e.kind == "resolved" and e.how == "call"]
             out += [(e.user, False, "객체흐름") for e in idx.uses.get(d.parent, []) if not (e.kind == "resolved" and e.how == "call")]
         # 속성 데이터 흐름: 이 메서드가 읽는 self 속성에 쓰는 메서드(처리기 등록 등) — 추정
         for attr in idx.reads.get(cur, ()):
@@ -2475,8 +2548,78 @@ def _steps(idx, cur, seeds, max_fanout):
         out.append((d.parent, True, "클래스속성→클래스"))
     if d.kind == "class":
         out += [(s, True, "하위클래스") for s in idx.subclasses.get(cur, ())]
-        out += [(f, True, "객체반환함수") for f in _factories(idx, cur)]
+        # 받은 인자를 그대로 돌려주기만 하는 함수(instrument_agent(agent) → agent)는 객체를 만들지 않는다 → 약한 연결
+        out += [(f, not (FEATURES["factory_needs_ctor"] and _returns_param_only(idx.defs[f])), "객체반환함수")
+                for f in _factories(idx, cur)]
+    if FEATURES["test_weak"]:
+        out = [(n, s and not (n in idx.defs and _is_example(idx.defs[n].path)), lab) for n, s, lab in out]
     return out
+
+
+def _ctor_like(idx, q):
+    """객체를 쓰는 것만으로 실행된다고 보는 메서드인가 — 생성자, 그리고 framework_entry면 `__call__`
+    (미들웨어·처리기처럼 객체를 넘겨받은 쪽이 부른다 — mcp-atlassian UserTokenMiddleware).
+    "다른 클래스가 부르는 비공개 메서드"도 넣어 봤으나 대부분 내부 도우미라 감사에서 과대·잘못이 38개 중 35개였다(D-030)."""
+    name = q.rsplit(".", 1)[-1]
+    return name in CONSTRUCTORS or (FEATURES["framework_entry"] and name == "__call__")
+
+
+def _is_route_decorator(dec):
+    """`@router.get("/x")`·`@app.route(...)`처럼 웹 라우트를 등록하는 데코레이터인가(route_strong이 꺼져 있으면 항상 아님)."""
+    base = dec.func if isinstance(dec, ast.Call) else dec
+    return FEATURES["route_strong"] and isinstance(base, ast.Attribute) and base.attr in ROUTE_METHODS
+
+
+def _walk_own_body(fn):
+    """함수 몸통의 노드를 돌되 안쪽 함수·클래스·람다의 몸통으로는 들어가지 않는다(데코레이터·기본값은 본다)."""
+    todo = list(fn.body)
+    while todo:
+        n = todo.pop()
+        yield n
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            todo.extend(n.decorator_list)
+            if not isinstance(n, ast.ClassDef):
+                todo.extend(n.args.defaults + [x for x in n.args.kw_defaults if x])
+        elif not isinstance(n, ast.Lambda):
+            todo.extend(ast.iter_child_nodes(n))
+
+
+def _returns_param_only(d):
+    """모든 return이 매개변수 이름 그대로인가(중첩 함수의 return은 보지 않는다)."""
+    if not isinstance(d.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    a = d.node.args
+    params = {x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs)}
+    rets, todo = [], list(d.node.body)
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(n, ast.Return):
+            rets.append(n.value)
+        todo.extend(ast.iter_child_nodes(n))
+    return bool(rets) and all(isinstance(v, ast.Name) and v.id in params for v in rets)
+
+
+def _is_example(path):
+    """시험·예제 파일인가(test_weak용). is_skipped에 데모 폴더를 더한다 — gradio `demo/`처럼 배포되지 않는 예제 스크립트"""
+    return is_skipped(path) or any(p in ("demo", "demos") for p in path.split("/")[:-1])
+
+
+def _nested_weak(e):
+    return e.nested and FEATURES["nested_weak"]
+
+
+def _is_property(d):
+    """property·cached_property·setter로 꾸민 메서드 — 속성을 읽거나 쓰기만 해도 실행된다."""
+    node = d.node
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    for dec in node.decorator_list:
+        name = _dotted(dec.func if isinstance(dec, ast.Call) else dec) or ""
+        if name.rsplit(".", 1)[-1] in ("property", "cached_property", "setter", "getter", "deleter"):
+            return True
+    return False
 
 
 def _descendants(idx, cls):
@@ -2561,6 +2704,9 @@ def trace(idx, seeds, max_fanout=None):
     t = Trace()
     for only_strong, out in ((True, t.strong), (False, t.reached), (None, t.clean)):
         q = deque()
+        # 보통 메서드(생성자가 아닌 것)를 고쳐서 닿은 클래스와 그 하위 클래스·별칭 — 객체를 쓰는 사용자가 그 메서드를
+        # 불러야 실행된다. 이 클래스의 객체반환함수는 약한 연결로 둔다(factory_needs_ctor). 다른 강한 길로도 닿으면 해제
+        obj_only = set()
         for s in seeds:
             out[s] = (0, None, "시작")
             q.append(s)
@@ -2573,6 +2719,26 @@ def trace(idx, seeds, max_fanout=None):
                 # 고친 줄이 모듈 최상위 실행문이면 모듈 자체가 시작점이 된다. 수정 커밋에는 이 취약점과 무관한 최상위 변경(import 정리·등록 추가)도
                 # 섞이므로, 거기서 import로 퍼지는 연결은 지우지 않되 약한 연결(판단 불가)로 둔다
                 raw = [(n, False, lab) for n, _, lab in raw]
+            if only_strong is True and (FEATURES["factory_needs_ctor"] or FEATURES["class_reg_needs_ctor"]):
+                if cur in obj_only:
+                    demote = ({"객체반환함수"} if FEATURES["factory_needs_ctor"] else set()) | \
+                             ({"클래스 등록"} if FEATURES["class_reg_needs_ctor"] else set())
+                    raw = [(n, s and lab not in demote, lab) for n, s, lab in raw]
+                for n, s, lab in raw:
+                    if not s or n not in idx.defs:
+                        continue
+                    if lab == "메서드→클래스" and not _ctor_like(idx, cur):
+                        new_obj = True
+                    elif lab in ("하위클래스", "클래스 별칭"):
+                        new_obj = cur in obj_only
+                    else:
+                        new_obj = False
+                    if n not in out:
+                        if new_obj:
+                            obj_only.add(n)
+                    elif n in obj_only and not new_obj:
+                        obj_only.discard(n)      # 다른 강한 길(생성자·호출 등)로도 닿음 → 객체반환함수를 다시 강하게 따라가도록 한 번 더 펼친다
+                        q.append(n)
             steps = [(n, strong, lab) for n, strong, lab in raw if (strong or not only_strong) and n in idx.defs]
             if only_strong is None:              # clean: 우연일 수 있는 연결 빼기
                 steps = [x for x in steps if not (x[2].startswith(GUESS_LABELS) and not x[2].endswith("(1)"))]
