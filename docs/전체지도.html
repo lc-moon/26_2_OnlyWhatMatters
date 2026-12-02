@@ -1,0 +1,337 @@
+<title>OnlyWhatMatters 지도</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* 레이아웃: 한 줄 읽기 폭의 세로 문서, 그림은 카드·흐름 상자로 */
+:root {
+  --bg: #ffffff; --fg: #15171c; --muted: #5d6472; --line: #dfe3ea; --soft: #f3f5f9;
+  --accent: #1f5fd6; --accent-soft: #e8f0fd;
+  --done: #1d7a55; --done-soft: #e3f4ec;
+  --now: #b4630a; --now-soft: #fcefdc;
+  --todo: #6b7180; --todo-soft: #eef0f4;
+  --bad: #b4322b; --bad-soft: #fbe7e5;
+  --sans: "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #13151a; --fg: #e9ecf2; --muted: #a2a9b6; --line: #2c313b; --soft: #1b1e25;
+  --accent: #7aa7ff; --accent-soft: #1c2a45;
+  --done: #5fd0a0; --done-soft: #15302a; --now: #f2b25c; --now-soft: #3a2a14;
+  --todo: #9aa1ae; --todo-soft: #23262e; --bad: #ff8a80; --bad-soft: #3d1d1b; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #13151a; --fg: #e9ecf2; --muted: #a2a9b6; --line: #2c313b; --soft: #1b1e25;
+  --accent: #7aa7ff; --accent-soft: #1c2a45;
+  --done: #5fd0a0; --done-soft: #15302a; --now: #f2b25c; --now-soft: #3a2a14;
+  --todo: #9aa1ae; --todo-soft: #23262e; --bad: #ff8a80; --bad-soft: #3d1d1b; color-scheme: dark }
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 16px; line-height: 1.75; margin: 0 }
+.wrap { max-width: 780px; margin: 0 auto; padding-block: 40px 80px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)) }
+h1 { font-size: 30px; line-height: 1.3; margin: 0 0 8px; font-weight: 700; text-wrap: balance }
+h2 { font-size: 21px; margin: 56px 0 6px; font-weight: 700; text-wrap: balance; display: flex; gap: 10px; align-items: baseline }
+h2 .no { font-family: var(--mono); font-size: 14px; color: var(--accent); font-weight: 500 }
+h3 { font-size: 16px; margin: 24px 0 6px; font-weight: 700 }
+p { margin: 8px 0 }
+.lead { color: var(--muted); font-size: 17px }
+.sub { color: var(--muted); margin-top: 0 }
+code { font-family: var(--mono); font-size: 0.88em; background: var(--soft); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px }
+ul { margin: 8px 0; padding-left: 20px } li { margin: 4px 0 }
+.toc { display: flex; flex-wrap: wrap; gap: 6px; margin: 20px 0 0; padding: 0; list-style: none }
+.toc a { display: inline-block; font-size: 14px; color: var(--accent); text-decoration: none; border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px }
+.toc a:hover, .toc a:focus-visible { background: var(--accent-soft); outline: none }
+.callout { background: var(--accent-soft); border-radius: 12px; padding: 14px 18px; margin: 16px 0 }
+.callout b { color: var(--accent) }
+.scroll { overflow-x: auto }
+/* 흐름도 */
+.lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin: 18px 0 }
+.lane { border: 1px solid var(--line); border-radius: 14px; padding: 14px; min-width: 0 }
+.lane h4 { margin: 0 0 4px; font-size: 15px }
+.lane .when { font-size: 13px; color: var(--muted); margin: 0 0 12px }
+.step { border-radius: 10px; padding: 10px 12px; border: 1px solid transparent }
+.step .t { font-weight: 700; font-size: 15px; line-height: 1.45 }
+.step .d { font-size: 13px; line-height: 1.5; margin-top: 2px; opacity: .9 }
+.arrow { text-align: center; color: var(--muted); font-size: 14px; line-height: 1; padding: 6px 0 }
+.done { background: var(--done-soft); color: var(--done); border-color: color-mix(in srgb, var(--done) 30%, transparent) }
+.now { background: var(--now-soft); color: var(--now); border-color: var(--now); border-width: 2px }
+.todo { background: var(--todo-soft); color: var(--todo); border-color: var(--line) }
+.tag { display: inline-block; font-size: 12px; font-weight: 500; border-radius: 999px; padding: 0 8px; margin-left: 4px; background: var(--bg); border: 1px solid currentColor; vertical-align: 1px }
+.join { margin: 6px 0 0; font-size: 14px; color: var(--muted); text-align: center }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--muted); margin-top: 6px }
+.legend span::before { content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; background: var(--c) }
+/* 코드 예시 */
+.codepair { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; margin: 16px 0 }
+.box { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; min-width: 0 }
+.box .hd { font-size: 13px; font-weight: 500; padding: 6px 12px; background: var(--soft); border-bottom: 1px solid var(--line); color: var(--muted) }
+pre { margin: 0; padding: 12px; font-family: var(--mono); font-size: 13px; line-height: 1.65; overflow-x: auto }
+.hl-seed { background: var(--now-soft); color: var(--now); border-radius: 4px; padding: 0 3px }
+.hl-noise { background: var(--todo-soft); color: var(--todo); border-radius: 4px; padding: 0 3px }
+.hl-pub { background: var(--accent-soft); color: var(--accent); border-radius: 4px; padding: 0 3px }
+.cm { color: var(--muted) }
+/* 용어 카드 */
+.terms { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin: 16px 0 }
+.term { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; min-width: 0 }
+.term .k { font-weight: 700 } .term .who { font-size: 12px; color: var(--muted); margin-left: 6px }
+.term p { font-size: 14px; line-height: 1.6; margin: 4px 0 0 }
+/* 표 */
+table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 14px 0 }
+th, td { border: 1px solid var(--line); padding: 9px 10px; text-align: left; vertical-align: top }
+th { background: var(--soft); font-weight: 500 }
+td.g-im { background: var(--bad-soft); color: var(--bad); font-weight: 700 }
+td.g-un { background: var(--now-soft); color: var(--now); font-weight: 700 }
+td.g-ok { background: var(--done-soft); color: var(--done); font-weight: 700 }
+/* 진행 막대 */
+.pipe { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 }
+.pipe .step { flex: 1 1 120px; min-width: 0; text-align: center; padding: 8px 6px }
+.pipe .step .t { font-size: 13px }
+/* 단계 타임라인 */
+.stages { margin: 14px 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden }
+.stage { display: grid; grid-template-columns: 34px 1fr 64px 64px; align-items: center; gap: 10px; padding: 10px 12px; border-top: 1px solid var(--line); font-size: 14px }
+.stage:first-child { border-top: 0; background: var(--soft); font-size: 12px; color: var(--muted); font-weight: 500 }
+.stage .n { font-family: var(--mono); color: var(--accent); font-weight: 500 }
+.stage .c { text-align: center }
+.stage .what b { display: block; font-size: 15px } .stage .what span { color: var(--muted); font-size: 13px; line-height: 1.5 }
+.dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: var(--accent) }
+.stage.final { background: var(--now-soft) }
+/* 결과 */
+.score { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 14px 0 }
+.score .card { border-radius: 12px; padding: 12px 14px; border: 1px solid var(--line); min-width: 0 }
+.score .card .lbl { font-size: 13px; color: var(--muted) }
+.score .card .v { font-size: 20px; font-weight: 700; margin: 2px 0 }
+.score .card .r { font-size: 13px; font-weight: 500 }
+.pass { color: var(--done) } .fail { color: var(--bad) }
+.bar { display: flex; height: 26px; border-radius: 7px; overflow: hidden; margin: 10px 0 4px; font-size: 12px; font-weight: 500 }
+.bar div { display: flex; align-items: center; justify-content: center; white-space: nowrap; min-width: 0 }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 14px 0 }
+.two .col { border-radius: 12px; padding: 12px 14px; min-width: 0 }
+.two .col h4 { margin: 0 0 6px; font-size: 15px }
+.two .col li { font-size: 14px; line-height: 1.6 }
+.fix { background: var(--done-soft) } .fix h4 { color: var(--done) }
+.lim { background: var(--todo-soft) } .lim h4 { color: var(--todo) }
+.pill { display: inline-block; font-size: 12px; border-radius: 999px; padding: 0 8px; background: var(--bg); border: 1px solid var(--line); color: var(--muted); margin-left: 4px }
+footer { margin-top: 56px; color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding-top: 14px }
+@media (max-width: 640px) {
+  .lanes, .codepair, .terms, .two, .score { grid-template-columns: 1fr }
+  h1 { font-size: 25px }
+  .stage { grid-template-columns: 26px 1fr 46px 46px; gap: 6px }
+}
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth } }
+</style>
+
+<div class="wrap">
+  <h1>OnlyWhatMatters 지도</h1>
+  <p class="lead">지금 뭘 만들고 있고, 어디까지 왔고, 뭐가 남았는지 처음 보는 사람 기준으로 정리함.</p>
+  <ul class="toc">
+    <li><a href="#what">뭘 하는 서비스</a></li>
+    <li><a href="#flow">큰 그림</a></li>
+    <li><a href="#terms">용어 4개</a></li>
+    <li><a href="#grade">등급 정하는 법</a></li>
+    <li><a href="#who">코드 vs LLM</a></li>
+    <li><a href="#where">어디까지 왔나</a></li>
+    <li><a href="#test">1~7단계</a></li>
+    <li><a href="#result">본시험 결과</a></li>
+    <li><a href="#next">고칠 것 · 한계</a></li>
+    <li><a href="#sure">장담 가능 / 불가</a></li>
+  </ul>
+
+  <h2 id="what"><span class="no">01</span>뭘 하는 서비스냐면</h2>
+  <p>차 리콜로 비유하면 쉬움.</p>
+  <ul>
+    <li><b>기존 도구</b>: "이 차종 리콜 대상임." 끝. 연식(=라이브러리 버전)만 보고 경고함</li>
+    <li><b>우리 도구</b>: "리콜 원인이 에어백 센서인데, 당신 차에 그 센서가 실제로 달려서 돌아가는지까지 봄"</li>
+  </ul>
+  <p>버전만 보고 경고하면 경고가 너무 많아져서 사람들이 다 무시하게 됨. 그래서 <b>고장 난 부분(취약한 함수)을 사용자 코드가 진짜 쓰는지</b>까지 보고, 진짜 급한 것만 골라 주는 게 목표임.</p>
+  <div class="callout"><b>못 고르겠으면?</b> "판단 불가 → 업데이트 권장"으로 냄. 이건 기존 도구가 원래 하는 말이랑 같음. 그래서 아무리 못해도 기존 도구보다 나빠지진 않음.</div>
+
+  <h2 id="flow"><span class="no">02</span>큰 그림</h2>
+  <p class="sub">일이 두 갈래로 나뉨. 왼쪽은 시스템이 취약점마다 미리 한 번 해 두는 일, 오른쪽은 사용자가 저장소를 맡겼을 때 하는 일.</p>
+  <div class="lanes">
+    <div class="lane">
+      <h4>시스템이 미리 해 둠</h4>
+      <p class="when">취약점 하나당 한 번. 사용자 코드는 안 씀</p>
+      <div class="step done"><div class="t">① 시작점 찾기 <span class="tag">코드</span></div><div class="d">수정 커밋에서 바뀐 함수 전부</div></div>
+      <div class="arrow">↓</div>
+      <div class="step todo"><div class="t">② 취약 함수 고르기 <span class="tag">LLM</span></div><div class="d">그중 진짜 취약점이랑 관련 있는 것만</div></div>
+      <div class="arrow">↓</div>
+      <div class="step now"><div class="t">③ 공개 이름 추적 <span class="tag">코드</span></div><div class="d">사용자가 부를 수 있는 바깥 이름 찾기</div></div>
+      <div class="arrow">↓</div>
+      <div class="step todo"><div class="t">④ DB에 저장 <span class="tag">코드</span></div><div class="d">"확실히 닿는 이름 / 애매하게 닿는 이름"</div></div>
+    </div>
+    <div class="lane">
+      <h4>사용자가 저장소를 맡김</h4>
+      <p class="when">검사할 때마다. 사용자 코드는 읽기만 하고 실행 안 함</p>
+      <div class="step done"><div class="t">⑤ 의존성 파일 읽기 <span class="tag">코드</span></div><div class="d">어떤 라이브러리 몇 버전 쓰는지</div></div>
+      <div class="arrow">↓</div>
+      <div class="step done"><div class="t">⑥ 취약 버전인가? <span class="tag">코드</span></div><div class="d">공개 취약점 DB(OSV)랑 대조. 아니면 경고 없음</div></div>
+      <div class="arrow">↓</div>
+      <div class="step todo"><div class="t">⑦ 사용자 코드가 뭘 부르나 <span class="tag">코드</span></div><div class="d">코드를 문법 구조(ast)로만 읽음</div></div>
+      <div class="arrow">↓</div>
+      <div class="step todo"><div class="t">⑧ DB랑 비교 → 등급 <span class="tag">코드</span></div><div class="d">설명 문장만 LLM이 씀</div></div>
+    </div>
+  </div>
+  <p class="join">④의 DB를 ⑧에서 꺼내 씀. 취약점마다 한 번만 만들어서 모든 사용자가 같이 씀(그래서 LLM 비용이 사용자 수랑 상관없음)</p>
+  <div class="legend">
+    <span style="--c: var(--done)">끝남</span>
+    <span style="--c: var(--now)">1~7단계로 검사한 곳 (①도 같이 검사함)</span>
+    <span style="--c: var(--todo)">아직 안 만듦</span>
+  </div>
+
+  <h2 id="terms"><span class="no">03</span>용어 4개만 알면 됨</h2>
+  <p class="sub">가짜 예시 하나로 설명함. 어떤 라이브러리에 취약점이 생겨서 수정 커밋이 나왔다고 치자.</p>
+  <div class="codepair">
+    <div class="box">
+      <div class="hd">라이브러리 안 (수정 커밋이 바꾼 곳 표시)</div>
+<pre><span class="hl-pub">def download(url):</span>       <span class="cm"># 공개 이름</span>
+    data = _get(url)
+    return <span class="hl-seed">_parse(data)</span>
+
+<span class="hl-seed">def _parse(data):</span>         <span class="cm"># ★ 고침 (취약점 본체)</span>
+    ...
+
+<span class="hl-noise">def _log(msg):</span>            <span class="cm"># 고침 (그냥 정리)</span>
+    ...</pre>
+    </div>
+    <div class="box">
+      <div class="hd">사용자 코드</div>
+<pre>import 라이브러리
+
+라이브러리.<span class="hl-pub">download</span>(주소)
+
+<span class="cm"># _parse는 한 번도
+# 직접 안 부름</span></pre>
+    </div>
+  </div>
+  <div class="terms">
+    <div class="term"><span class="k">취약 버전</span><span class="who">코드가 판정</span><p>취약점이 들어 있는 라이브러리 버전. 이게 아니면 아예 경고 안 함.</p></div>
+    <div class="term"><span class="k">시작점</span><span class="who">코드가 찾음</span><p>수정 커밋이 바꾼 함수 <b>전부</b>. 위 예시에선 <code>_parse</code>, <code>_log</code> 둘 다.</p></div>
+    <div class="term"><span class="k">취약 함수</span><span class="who">LLM이 고를 예정</span><p>시작점 중 <b>진짜 취약점이랑 관련 있는 것</b>. 위 예시에선 <code>_parse</code>만. <code>_log</code>는 같은 커밋에 섞인 정리일 뿐.</p></div>
+    <div class="term"><span class="k">공개 이름</span><span class="who">코드가 추적</span><p>취약 함수까지 이어지는 <b>바깥 이름</b>. 위 예시에선 <code>download</code>. 사용자는 이걸 부름.</p></div>
+  </div>
+  <div class="callout"><b>왜 공개 이름까지 찾아야 하나?</b> 사용자 코드엔 <code>_parse</code>가 안 나옴. 이름만 비교하면 "안 씀 → 여유 있음"으로 위험을 놓침. 그래서 <code>_parse</code>를 부르는 바깥 이름(<code>download</code>)을 라이브러리 안에서 거슬러 찾아 둠. 1~7단계에서 검사한 게 이 부분.</div>
+
+  <h2 id="grade"><span class="no">04</span>등급 정하는 법</h2>
+  <p class="sub">취약 버전을 쓰고 있다는 전제에서, DB 쪽 표시와 사용자 코드 쪽을 같이 봄.</p>
+  <div class="scroll"><table>
+    <tr><th>DB 쪽 ＼ 사용자 코드 쪽</th><th>확실히 부름<br><code>download(주소)</code></th><th>애매하게 부름<br>이름을 문자열로 꺼내 부름 등</th><th>안 부름<br>(코드를 다 읽었을 때)</th></tr>
+    <tr><th>확실히 닿는 이름</th><td class="g-im">즉시 조치</td><td class="g-un">판단 불가</td><td class="g-ok">여유 있음</td></tr>
+    <tr><th>애매하게 닿는 이름</th><td class="g-un">판단 불가</td><td class="g-un">판단 불가</td><td class="g-ok">여유 있음</td></tr>
+    <tr><th>정보 부족한 취약점<br><span style="font-weight:400;color:var(--muted)">시작점 없음, 못 읽은 파일 있음</span></th><td class="g-un">판단 불가</td><td class="g-un">판단 불가</td><td class="g-un">판단 불가</td></tr>
+  </table></div>
+  <ul>
+    <li>여러 칸에 걸리면 위험한 쪽이 이김 (즉시 조치 &gt; 판단 불가 &gt; 여유 있음)</li>
+    <li>"확실히 안 닿음"인 이름은 DB에 넣을 필요도 없음</li>
+    <li>완성되면 판단 불가가 꽤 많을 듯. 실제 비율은 ⑦⑧ 만들고 재야 앎</li>
+  </ul>
+
+  <h2 id="who"><span class="no">05</span>코드가 할 일, LLM이 할 일</h2>
+  <p class="sub">원칙: <b>판정은 코드</b>(늘 같은 답이 나와야 하니까), <b>줄글 해석이랑 설명만 LLM</b>.</p>
+  <div class="scroll"><table>
+    <tr><th>일</th><th>누가</th><th>왜</th></tr>
+    <tr><td>시작점 찾기</td><td>코드</td><td>커밋에서 바뀐 줄 번호 → 그 줄이 든 함수. 기계적으로 됨</td></tr>
+    <tr><td>취약 함수 고르기</td><td><b>LLM</b></td><td>"이 중 뭐가 취약점 수정이냐"는 취약점 설명(줄글)이랑 수정 내용을 읽고 판단해야 함. 코드는 줄글 못 읽음</td></tr>
+    <tr><td>LLM이 고른 이름 확인</td><td>코드</td><td>진짜 있는 함수인지 확인. 지어낸 이름은 버림</td></tr>
+    <tr><td>공개 이름 추적</td><td>코드</td><td>함수가 함수를 부르는 관계를 문법 구조로 따라감</td></tr>
+    <tr><td>사용자 코드 검사, 등급</td><td>코드</td><td>사용자 코드는 LLM에 절대 안 보냄. 실행도 안 함</td></tr>
+    <tr><td>결과 설명 문장</td><td><b>LLM</b></td><td>등급은 안 건드리고 읽기 쉬운 문장만</td></tr>
+  </table></div>
+
+  <h2 id="where"><span class="no">06</span>지금 어디까지 왔나</h2>
+  <div class="pipe">
+    <div class="step done"><div class="t">버전 판정</div></div>
+    <div class="step done"><div class="t">시작점 찾기</div></div>
+    <div class="step todo"><div class="t">취약 함수 (LLM)</div></div>
+    <div class="step now"><div class="t">공개 이름 추적</div></div>
+    <div class="step todo"><div class="t">사용자 코드 검사</div></div>
+    <div class="step todo"><div class="t">등급 + 설명</div></div>
+    <div class="step todo"><div class="t">평가·웹·배포</div></div>
+  </div>
+  <p>LLM 칸을 건너뛰고 추적을 먼저 만든 이유: LLM이 뭘 고르든 결국 추적을 거쳐야 사용자 코드랑 비교할 수 있어서. LLM이 없는 지금은 <b>시작점 전부를 취약 함수로 치고</b> 추적함. 놓치진 않는데 경고가 늘어남.</p>
+
+  <h2 id="test"><span class="no">07</span>1~7단계는 뭐였냐면</h2>
+  <p class="sub">추적 엔진이 믿을 만한지 <b>남이 만든 정답</b>으로 시험 본 과정. 내가 만든 정답 20건만으로는 정답 자체가 틀렸을 수도 있어서.</p>
+  <p>시험 비유 그대로임: <b>연습문제 → 모의고사(3번) → 본시험(1번, 봉인)</b>. 채점 기준이랑 합격선은 결과 보기 전에 미리 정해 둠. 사례마다 "수정 커밋 → 시작점 → 추적 → 후보"를 끝까지 돌렸으니 <b>시작점 찾기도 같이 시험 본 것</b>.</p>
+  <div class="stages">
+    <div class="stage"><span></span><span>무엇을</span><span class="c">시작점</span><span class="c">추적</span></div>
+    <div class="stage"><span class="n">0</span><span class="what"><b>판 깔기</b><span>채점 기준·합격선 정하고, 자료를 연습/모의고사/본시험으로 나눠 본시험은 봉인</span></span><span class="c"></span><span class="c"></span></div>
+    <div class="stage"><span class="n">1</span><span class="what"><b>아는 구멍 막기</b><span>미리 알던 약점들 고침</span></span><span class="c"><i class="dot"></i></span><span class="c"><i class="dot"></i></span></div>
+    <div class="stage"><span class="n">2</span><span class="what"><b>공개 시험지로 점검</b><span>연구용 "함수 호출 관계 정답" 자료로 놓친 연결 세기</span></span><span class="c"></span><span class="c"><i class="dot"></i></span></div>
+    <div class="stage"><span class="n">3</span><span class="what"><b>시작점만 따로 점검</b><span>다른 연구진 도구가 찾은 "바뀐 함수"랑 비교 → 우리가 놓친 것 0개. 옛 버전에선 시작점이 사라지기도 해서 "그러면 여유 있음 금지" 규칙 추가</span></span><span class="c"><i class="dot"></i></span><span class="c"></span></div>
+    <div class="stage"><span class="n">4</span><span class="what"><b>모의고사 3번</b><span>533건. 마지막 회차 진짜 누락 0</span></span><span class="c"><i class="dot"></i></span><span class="c"><i class="dot"></i></span></div>
+    <div class="stage"><span class="n">5</span><span class="what"><b>즉시 조치 다듬기</b><span>"확실"이라 했는데 아닌 것들을 판단 불가로 내림. 지우진 않음</span></span><span class="c"></span><span class="c"><i class="dot"></i></span></div>
+    <div class="stage"><span class="n">6</span><span class="what"><b>엔진 고정</b><span>본시험 전에 엔진을 못 고치게 버전 박제</span></span><span class="c"></span><span class="c"></span></div>
+    <div class="stage final"><span class="n">7</span><span class="what"><b>본시험 (한 번)</b><span>봉인 자료 260건. 결과 그대로 기록</span></span><span class="c"><i class="dot"></i></span><span class="c"><i class="dot"></i></span></div>
+  </div>
+
+  <h2 id="result"><span class="no">08</span>본시험 결과: 셋 중 하나 합격</h2>
+  <div class="score">
+    <div class="card"><div class="lbl">위험한데 놓친 사례</div><div class="v">260건 중 1건</div><div class="r fail">불합격 (기준 0건)</div></div>
+    <div class="card"><div class="lbl">전문가가 적은 취약 함수 놓침</div><div class="v">0건</div><div class="r pass">합격</div></div>
+    <div class="card"><div class="lbl">"즉시 조치"가 진짜 확실한가</div><div class="v">40개 중 25개 문제</div><div class="r fail">불합격</div></div>
+  </div>
+  <p><b>놓친 1건</b>: 수정 커밋이 함수가 아니라 파일 맨 위의 import 한 줄을 지운 경우였음. 엔진은 "함수 안에서 바뀐 줄"만 시작점으로 잡아서 시작점을 하나도 못 찾음 → <b>시작점 찾기 단계</b>에서 생긴 누락.</p>
+  <p><b>즉시 조치 40개 감사</b>:</p>
+  <div class="bar" role="img" aria-label="40개 중 확실 10, 조건부 5, 과대 19, 잘못 6">
+    <div style="flex:10;background:var(--done-soft);color:var(--done)">확실 10</div>
+    <div style="flex:5;background:var(--accent-soft);color:var(--accent)">조건부 5</div>
+    <div style="flex:19;background:var(--now-soft);color:var(--now)">과대 19</div>
+    <div style="flex:6;background:var(--bad-soft);color:var(--bad)">잘못 6</div>
+  </div>
+  <ul>
+    <li><b>조건부</b>: 특정 설정일 때만 실행됨. 괜찮은 쪽으로 침</li>
+    <li><b>과대</b>: "확실히 실행"이라 했는데 실제론 "실행될 수도 있음". 경고가 <b>과했던</b> 것 (위험을 놓친 건 아님)</li>
+    <li><b>잘못</b>: 소스에 없는 연결을 엔진이 지어냄. 버그</li>
+    <li>40개 중 37개가 한 라이브러리에 몰려서 전체를 대표하진 못함 (그 라이브러리가 후보 수가 압도적으로 많았음)</li>
+  </ul>
+  <div class="callout"><b>누락 검사는 표본이 아니라 전수였음.</b> 260건 전부 "시험 코드가 실제로 부르는 함수가 후보에 있나"를 자동 대조하고, 걸린 것만 사람(검토자)이 판정함. 표본은 "즉시 조치가 과한가" 볼 때만 씀.</div>
+
+  <h2 id="next"><span class="no">09</span>고칠 것 · 한계로 남길 것</h2>
+  <p class="sub">본시험은 다시 못 봄(답 보고 푼 시험이 되니까). 대신 찾은 버그는 고치고, 고친 뒤에 새 누락이 없는지만 다시 돌려 확인함.</p>
+  <div class="two">
+    <div class="col fix">
+      <h4>고칠 것 7개</h4>
+      <ul>
+        <li>지운 import 줄도 시작점으로 잡기 <span class="pill">시작점</span></li>
+        <li>내용이 비어서 온 수정 파일을 조용히 넘기지 말고 "못 읽음"으로 표시 <span class="pill">시작점</span></li>
+        <li>"함수를 넘겨 등록함" 규칙이 그냥 데이터에도 걸리던 버그 <span class="pill">추적</span></li>
+        <li>반복문 안 임시 변수를 바깥 변수로 착각 <span class="pill">추적</span></li>
+        <li>이름 같은 함수랑 파일(모듈)을 착각 <span class="pill">추적</span></li>
+        <li>문자열 서식 <code>%</code>를 나머지 연산으로 착각 <span class="pill">추적</span></li>
+        <li>(선택) 코드에 박힌 값 때문에 절대 못 들어가는 분기 걸러내기 <span class="pill">추적</span></li>
+      </ul>
+    </div>
+    <div class="col lim">
+      <h4>한계로 남길 것 4개</h4>
+      <ul>
+        <li><b>값 흐름 전부 따라가기</b>: 변수에 담겨 여기저기 넘어가는 값까지 추적. 며칠짜리라 기간 안에 무리</li>
+        <li><b>실행해 봐야 아는 것</b>: 어떤 종류의 객체가 올지는 실행 전엔 모름. 정적 분석의 근본 한계</li>
+        <li><b>함수를 넘기기만 한 경우</b>: 받은 쪽이 실행할지 모름. "확실"로 둠. "애매"로 바꾸면 진짜 위험한 것까지 덜 급하게 표시돼서</li>
+        <li><b>같은 커밋에 섞인 무관한 수정</b>: LLM 단계(②)가 걸러낼 몫</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2 id="sure"><span class="no">10</span>장담 가능 / 불가</h2>
+  <p class="sub">완벽한 정적 분석은 이론적으로 불가능함. 그래서 목표는 두 개: <b>틀릴 땐 안전한 쪽(판단 불가)으로 틀리기</b>, <b>얼마나 틀리는지 재서 밝히기</b>.</p>
+  <div class="scroll"><table>
+    <tr><th></th><th>내용</th><th>왜 / 어떻게 보완</th></tr>
+    <tr><td class="g-ok">장담</td><td>사용자 코드를 실행 안 하고 LLM에도 안 보냄</td><td>설계로 막아 둠</td></tr>
+    <tr><td class="g-ok">장담</td><td>취약 버전 판정은 늘 같은 답</td><td>코드가 규칙대로 판정. 단, 취약점 DB 자체의 오류는 남음</td></tr>
+    <tr><td class="g-ok">장담</td><td>"등급 내리기" 규칙 때문에 생기는 누락은 없음</td><td>지우지 않고 내리기만 함</td></tr>
+    <tr><td class="g-un">원칙만</td><td>정보 부족하면 여유 있음 금지</td><td>규칙은 정해 둠. ⑦⑧ 만들 때 꼭 구현해야 함</td></tr>
+    <tr><td class="g-im">불가</td><td>시작점을 빠짐없이 찾음</td><td>새 유형이 또 나올 수 있음. 일부만 빠지는 게 제일 위험 → 못 읽은 게 있으면 판단 불가로</td></tr>
+    <tr><td class="g-im">불가</td><td>LLM이 취약 함수를 맞게 고름</td><td>LLM은 틀림 → 안 고른 시작점도 <b>지우지 말고 판단 불가로</b> 두기(LLM 만들 때 정할 것) + 전문가 기록으로 정확도 측정</td></tr>
+    <tr><td class="g-im">불가</td><td>공개 이름 추적 누락 0</td><td>정적 분석 한계 + 버그. 실측은 260건 중 1건</td></tr>
+    <tr><td class="g-im">불가</td><td>정답지·검토가 완벽함</td><td>내가 만든 정답, Claude 검토, 외부 자료 잡음 → 출처 다른 자료 여러 개로 교차, 일부는 직접 소스 확인</td></tr>
+  </table></div>
+
+  <h2><span class="no">11</span>다음 순서</h2>
+  <div class="pipe">
+    <div class="step now"><div class="t">버그 7개 고치고 다시 돌려 확인</div></div>
+    <div class="step todo"><div class="t">추적 엔진 마무리</div></div>
+    <div class="step todo"><div class="t">② LLM 취약 함수</div></div>
+    <div class="step todo"><div class="t">⑦⑧ 사용자 코드 검사·등급</div></div>
+    <div class="step todo"><div class="t">정확도 평가</div></div>
+  </div>
+  <p>12/7(월)이 최종 보고서·발표 마감. 남은 칸이 많아서 버그 고친 뒤에 12/7 전까지 뭘 끝낼지 한 번 정해야 함.</p>
+
+  <footer>2026-12-02 기준. 숫자는 본시험·모의고사 기록에서 옮김. 예시 코드는 설명용 가짜임.</footer>
+</div>
