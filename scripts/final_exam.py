@@ -7,7 +7,9 @@
     py scripts/final_exam.py report                         지표 요약
     py scripts/final_exam.py suspects                       독립 판정에 넘길 누락 의심 목록
     py scripts/final_exam.py sample                         즉시 조치 감사 표본 40개(씨앗 20261130)
-    py scripts/final_exam.py audit                          표본 → 감사 묶음(강한 경로·소스 위치)
+    py scripts/final_exam.py audit [--jobs N]               표본 → 감사 묶음(강한 경로·소스 위치)
+    공통 선택: --work=폴더이름(결과 폴더, 기본 final) --tag=이름(감사 표본·묶음 파일 이름에 붙임)
+              sample --per-case: 즉시 후보가 있는 사례에서 40건을 뽑아 사례마다 1개(한 패키지 몰림 방지, 본시험 뒤 참고 감사)
     절차와 판정·감사 지시문: docs/본시험_절차.md
 
 자료와 실행 증거(모의고사 scripts/mock_exam.py와 같은 채점 함수를 쓴다)
@@ -38,10 +40,11 @@ import mock_exam as me  # noqa: E402
 import measure_entrypoints as m  # noqa: E402
 from analyze_osv import github_headers  # noqa: E402
 from external_data import EXT, SEALED, SPLITS, sha256  # noqa: E402
-from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, is_skipped, patch_seeds,  # noqa: E402
+from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, is_seed_skipped, patch_seeds,  # noqa: E402
                                          public_names, select_files, trace)
 
 WORK = EXT / "work" / "final"
+TAG = ""                                   # 감사 표본·묶음 파일 이름에 붙는 꼬리(--tag)
 SEED = 20261130
 DATASETS = ("ghsa_b", "newcve_b", "vul4py", "swebench")
 
@@ -72,7 +75,8 @@ def split_diff(text):
 
 
 def apply_patch(old, patch):
-    """hunk 글자를 옛 글자에 적용한다. 줄이 맞지 않으면 ValueError(패치가 그 기준 커밋에 맞지 않음)."""
+    """hunk 글자를 옛 글자에 적용한다. 적힌 줄 번호에서 문맥이 맞지 않으면 앞뒤로 가까운 곳부터 같은 문맥을 찾는다
+    (git apply·patch의 줄 밀림 허용과 같은 방식, 문맥은 그대로 맞아야 함). 어디에도 없으면 ValueError."""
     src = (old or "").splitlines(keepends=True)
     out, pos = [], 0
     lines = patch.splitlines(keepends=True)
@@ -83,29 +87,43 @@ def apply_patch(old, patch):
             i += 1
             continue
         start = int(h.group(1)) - (0 if h.group(2) == "0" else 1)
-        out += src[pos:start]
-        pos = start
         i += 1
+        body = []
         while i < len(lines) and not lines[i].startswith("@@"):
-            t = lines[i]
-            body = t[1:]
+            body.append(lines[i])
+            i += 1
+        want = [x[1:].rstrip("\r\n") if x != "\n" else "" for x in body if x.startswith((" ", "-")) or x == "\n"]
+        at = _find_block(src, want, start, pos)
+        if at is None:
+            raise ValueError("문맥 줄이 맞지 않음")
+        out += src[pos:at]
+        pos = at
+        for t in body:
             if t.startswith("\\"):              # "\ No newline at end of file"
                 if out and out[-1].endswith("\n"):
                     out[-1] = out[-1][:-1]
             elif t.startswith(" ") or t == "\n":
-                if pos >= len(src) or src[pos].rstrip("\r\n") != body.rstrip("\r\n"):
-                    raise ValueError("문맥 줄이 맞지 않음")
                 out.append(src[pos])
                 pos += 1
             elif t.startswith("-"):
-                if pos >= len(src) or src[pos].rstrip("\r\n") != body.rstrip("\r\n"):
-                    raise ValueError("지울 줄이 맞지 않음")
                 pos += 1
             elif t.startswith("+"):
-                out.append(body)
-            i += 1
+                out.append(t[1:])
     out += src[pos:]
     return "".join(out)
+
+
+def _find_block(src, want, start, lo):
+    """src에서 want(줄 목록, 끝 공백 무시)가 시작하는 위치 — start에서 가까운 순서로, lo 앞은 보지 않는다."""
+    def ok(p):
+        return p + len(want) <= len(src) and all(src[p + k].rstrip("\r\n") == w for k, w in enumerate(want))
+    for d in range(0, len(src) + 1):
+        for p in ((start,) if d == 0 else (start - d, start + d)):
+            if lo <= p <= len(src) and ok(p):
+                return p
+        if start - d < lo and start + d > len(src):
+            break
+    return None
 
 
 def failing_tests_swe(tests):
@@ -151,7 +169,7 @@ def analyze_patch(owner, repo, base, patch, test_patch, pkg, H):
         if not fn.endswith(".py"):
             non_py.append(fn)
             continue
-        if is_skipped(fn) or not f["patch"] or f["status"] == "removed":
+        if is_seed_skipped(fn) or not f["patch"] or f["status"] == "removed":
             continue
         if fn in old_idx.unnamed:
             unnamed.append(fn)
@@ -424,18 +442,29 @@ def report():
             print(f"   실행 증거 이름 {dict(ev)} · 통과 사례 안의 빠진 이름 {hidden}" + (f" · 기록 함수 {dict(cu)}" if cu else ""))
 
 
-def sample():
-    """본시험 결과의 즉시 조치 후보 전체에서 씨앗으로 40개(계획 §8). 감사 자료(경로·소스 위치)는 뽑은 것만 다시 계산한다."""
-    pool = []
+def sample(per_case=False):
+    """즉시 조치 감사 표본 40개. 기본은 본시험 결과의 즉시 조치 후보 전체에서 씨앗으로 40개(계획 §8).
+    per_case: 즉시 후보가 있는 사례에서 40건을 뽑고 사례마다 1개 — 후보가 많은 패키지 몇 개가 표본을 독차지하지 않게
+    (본시험 표본 40개 중 37개가 한 패키지였다). 본시험 합격 판정에는 쓰지 않는 참고 감사용. 감사 자료는 뽑은 것만 다시 계산한다."""
+    rng = random.Random(SEED)
+    by_case = {}
     for name in DATASETS:
         p = WORK / f"{name}.json"
         if p.exists():
             for cid, v in json.loads(p.read_text(encoding="utf-8")).items():
-                pool += [(name, cid, q) for q in v.get("immediate", [])]
-    pool.sort()
-    picks = random.Random(SEED).sample(pool, min(40, len(pool)))
-    (WORK / "audit_sample.json").write_text(json.dumps(picks, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"즉시 조치 후보 {len(pool)}개 중 {len(picks)}개를 뽑아 {WORK / 'audit_sample.json'}에 저장")
+                if v.get("immediate"):
+                    by_case[(name, cid)] = v["immediate"]
+    if per_case:
+        keys = rng.sample(sorted(by_case), min(40, len(by_case)))
+        picks = [(n, c, rng.choice(by_case[(n, c)])) for n, c in keys]
+        what = f"즉시 후보가 있는 사례 {len(by_case)}건 중 {len(picks)}건, 사례마다 1개"
+    else:
+        pool = sorted((n, c, q) for (n, c), qs in by_case.items() for q in qs)
+        picks = random.Random(SEED).sample(pool, min(40, len(pool)))
+        what = f"즉시 조치 후보 {len(pool)}개 중 {len(picks)}개"
+    out = WORK / f"audit_sample{TAG}.json"
+    out.write_text(json.dumps(picks, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"{what}를 뽑아 {out}에 저장")
 
 
 def suspects():
@@ -456,52 +485,69 @@ def suspects():
           f"{sum(len(x['후보에 없는 실행 증거 이름']) + len(x['후보에 없는 기록 함수']) for x in out)}개 → {WORK / 'suspects.json'}")
 
 
-def audit():
-    """감사 표본 → 감사 묶음(20개씩). 뽑힌 사례만 다시 추적해 강한 경로와 고치기 전·후 소스 위치를 붙인다."""
+def _audit_one(i, name, cid, q, urls, pkg, row):
+    """표본 하나 → 감사 항목(못 만들면 None). 사례를 다시 추적해 강한 경로와 고치기 전·후 소스 위치를 붙인다."""
     from onlywhatmatters.entrypoints import path_of
-    picks = json.loads((WORK / "audit_sample.json").read_text(encoding="utf-8"))
+    H = github_headers()
+    if row is not None:
+        owner, repo = row["repo"].split("/")
+        rs = [analyze_patch(owner, repo, row["base_commit"], row["patch"], row["test_patch"], pkg, H)]
+        patch_file = WORK / f"patches{TAG}" / f"{i}.diff"
+        patch_file.parent.mkdir(parents=True, exist_ok=True)
+        patch_file.write_text(row["patch"], encoding="utf-8")
+        after = str(patch_file)
+    else:
+        rs = me.run_commits(urls, pkg, H)
+    for r, u in zip(rs, urls or [None]):
+        if "error" in r or q not in r["trace"].strong:
+            continue
+        if u:
+            owner, repo, _ = me.COMMIT_RE.search(u).groups()
+            after = str(m.SRC_DIR / f"{owner}__{repo.removesuffix('.git')}__{r['sha'][:12]}")
+        p = path_of(r["trace"], q, strong=True)
+        return {"번호": i, "패키지": pkg, "시작점": sorted(r["seeds"]),
+                "고치기 전 소스": str(m.SRC_DIR / f"{owner}__{repo.removesuffix('.git')}__{r['parent'][:12]}"),
+                "고친 후 소스" if u else "수정 패치": after, "후보": q,
+                "경로": " → ".join(f"[{lab}] {x}" if lab != "시작" else x for x, lab in p)}
+    return None
+
+
+def audit(jobs=1):
+    """감사 표본 → 감사 묶음(20개씩). 뽑힌 사례만 다시 추적한다(사례마다 따로라 동시에 돌린다)."""
+    from concurrent.futures import ProcessPoolExecutor
+    picks = json.loads((WORK / f"audit_sample{TAG}.json").read_text(encoding="utf-8"))
     osv = me.osv_entries()
     want = {(n, c) for n, c, _ in picks}
     info = {(n, c[0]): c for n in sorted({n for n, _ in want}) for c in cases(n, osv) if (n, c[0]) in want}
-    H = github_headers()
-    items = []
+    args = []
     for i, (name, cid, q) in enumerate(picks, 1):
         _, urls, pkg, _, _, row = info[(name, cid)]
-        if row is not None:
-            owner, repo = row["repo"].split("/")
-            rs = [analyze_patch(owner, repo, row["base_commit"], row["patch"], row["test_patch"], pkg, H)]
-            patch_file = WORK / "patches" / f"{i}.diff"
-            patch_file.parent.mkdir(parents=True, exist_ok=True)
-            patch_file.write_text(row["patch"], encoding="utf-8")
-            after = str(patch_file)
-        else:
-            rs = me.run_commits(urls, pkg, H)
-        for r, u in zip(rs, urls or [None]):
-            if "error" in r or q not in r["trace"].strong:
-                continue
-            if u:
-                owner, repo, _ = me.COMMIT_RE.search(u).groups()
-                after = str(m.SRC_DIR / f"{owner}__{repo.removesuffix('.git')}__{r['sha'][:12]}")
-            p = path_of(r["trace"], q, strong=True)
-            items.append({"번호": i, "패키지": pkg, "시작점": sorted(r["seeds"]),
-                          "고치기 전 소스": str(m.SRC_DIR / f"{owner}__{repo.removesuffix('.git')}__{r['parent'][:12]}"),
-                          "고친 후 소스" if u else "수정 패치": after, "후보": q,
-                          "경로": " → ".join(f"[{lab}] {x}" if lab != "시작" else x for x, lab in p)})
-            break
+        args.append((i, name, cid, q, urls, pkg, row))
+    with ProcessPoolExecutor(max_workers=jobs) as ex:
+        items = [x for x in ex.map(_audit_one, *zip(*args)) if x]
     for b in range(0, len(items), 20):
-        (WORK / f"audit_batch{b // 20 + 1}.json").write_text(json.dumps(items[b:b + 20], ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"감사 묶음 {len(items)}개(표본 {len(picks)}개) → {WORK}/audit_batch*.json")
+        (WORK / f"audit{TAG}_batch{b // 20 + 1}.json").write_text(json.dumps(items[b:b + 20], ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"감사 묶음 {len(items)}개(표본 {len(picks)}개) → {WORK}/audit{TAG}_batch*.json")
 
 
 def main():
+    global WORK, TAG
     a = sys.argv[1:]
+    for x in a:
+        if x.startswith("--work="):
+            WORK = EXT / "work" / x.split("=", 1)[1]
+        elif x.startswith("--tag="):
+            TAG = "_" + x.split("=", 1)[1]
+    jobs = int(a[a.index("--jobs") + 1]) if "--jobs" in a else 1
     if a and a[0] == "run":
-        jobs = int(a[a.index("--jobs") + 1]) if "--jobs" in a else 1
         names = [x for x in a[1:] if x in DATASETS]
         run(names or list(DATASETS), jobs)
-    elif a and a[0] in ("check", "codeql", "jarvis", "report", "sample", "suspects", "audit"):
-        {"check": check, "codeql": codeql, "jarvis": jarvis, "report": report, "sample": sample, "suspects": suspects,
-         "audit": audit}[a[0]]()
+    elif a and a[0] == "sample":
+        sample(per_case="--per-case" in a)
+    elif a and a[0] == "audit":
+        audit(jobs)
+    elif a and a[0] in ("check", "codeql", "jarvis", "report", "suspects"):
+        {"check": check, "codeql": codeql, "jarvis": jarvis, "report": report, "suspects": suspects}[a[0]]()
     else:
         print(__doc__)
 

@@ -37,6 +37,12 @@ class Patch(unittest.TestCase):
                          "def f(x):\n    y = x\n    return y\n\n\ndef g():\n    return 1\n")
         self.assertEqual(fe.apply_patch("", fs[1]["patch"]), "def test_f():\n    assert True\n")
 
+    def test_shifted_hunk(self):
+        # 적힌 줄 번호보다 두 줄 아래에 같은 문맥이 있으면 거기에 적용한다(본시험에서 패치 적용 실패 2건)
+        fs = fe.split_diff(DIFF)
+        self.assertEqual(fe.apply_patch("# a\n# b\n" + OLD, fs[0]["patch"]),
+                         "# a\n# b\ndef f(x):\n    y = x\n    return y\n\n\ndef g():\n    return 1\n")
+
     def test_mismatch_raises(self):
         fs = fe.split_diff(DIFF)
         with self.assertRaises(ValueError):

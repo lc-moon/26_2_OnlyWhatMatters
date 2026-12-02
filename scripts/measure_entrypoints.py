@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from analyze_osv import CANDIDATES_PATH, GH_COMMIT_RE, ROOT, github_headers  # noqa: E402
 from onlywhatmatters import entrypoints  # noqa: E402
 from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, default_enabled, entry_points, is_coincidental,  # noqa: E402
-                                         is_skipped, patch_seeds, path_of, public_names, select_files, trace)
+                                         diff_patch, is_seed_skipped, patch_seeds, path_of, public_names, select_files, trace)
 
 SRC_DIR = ROOT / "data" / "src"
 OUT_DIR = ROOT / "data" / "entrypoints"
@@ -84,8 +84,9 @@ def measure(row, headers):
         owner, repo, sha = GH_COMMIT_RE.search(c).groups()
         meta = requests.get(f"https://api.github.com/repos/{owner}/{repo}/commits/{sha}", headers=headers, timeout=60).json()
         parent = meta["parents"][0]["sha"]
-        old_idx = Index(select_files(fetch_source(owner, repo, parent, headers), pkg))
-        new_idx = Index(select_files(fetch_source(owner, repo, meta["sha"], headers), pkg))
+        old_src, new_src = fetch_source(owner, repo, parent, headers), fetch_source(owner, repo, meta["sha"], headers)
+        old_idx = Index(select_files(old_src, pkg))
+        new_idx = Index(select_files(new_src, pkg))
         seeds = set()
         for f in meta.get("files", []):
             fn = f["filename"]
@@ -94,12 +95,13 @@ def measure(row, headers):
             if not fn.endswith(".py"):
                 res["non_py"].append(fn)
                 continue
-            if is_skipped(fn) or not f.get("patch"):
+            if is_seed_skipped(fn):
                 continue
+            patch = f.get("patch") or diff_patch(old_src.get(f.get("previous_filename", fn), ""), new_src.get(fn, ""))
             if fn in old_idx.unnamed:            # 모듈 이름을 못 붙여 색인에서 빠진 파일 — 시작점을 잃는다(D-027: 여유 있음 금지)
                 res.setdefault("unnamed_seed_files", []).append(fn)
             # 지운·바꾼 줄, 정의 안에 끼어든 추가 줄, 고친 후 쪽에서 고치기 전에도 있던 정의(patch_seeds)
-            seeds |= patch_seeds(old_idx, new_idx, f.get("previous_filename", fn), fn, f["patch"],
+            seeds |= patch_seeds(old_idx, new_idx, f.get("previous_filename", fn), fn, patch,
                                  old_side=f["status"] != "added")
         res["seeds"] += sorted(seeds)
         for a in answers:                        # 정답 이름을 고치기 전 소스의 실제 정의로 맞춘다

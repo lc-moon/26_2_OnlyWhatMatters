@@ -111,6 +111,8 @@ FEATURES = {
     "returned_closure": False,    # 바깥 함수가 돌려주는 안쪽 함수(return loader·데코레이터의 wrapper)는 안쪽 함수 규칙에서 뺀다.
                                   # 꺼 둠: 바깥 함수는 안쪽 함수를 만들어 돌려줄 뿐 부르지 않는다 — 감사에서 늘어난 7개 모두 과대(D-030)
     "test_weak": True,            # 시험·예제 파일의 정의로 가는 연결은 약한 연결 — 사용자가 가져다 쓰는 공개 이름이 아니다(빼지 않고 판단 불가로)
+    "const_branch": True,         # 부르는 곳이 글자 그대로 넘긴 값(False·None 등)으로는 불리는 함수의 분기(if rational is None:)에
+                                  # 절대 못 들어가면 그 호출은 약한 연결 — 본시험 감사 과대 중 "앞에서 넘긴 값 때문에 못 들어가는 분기"
 }
 # 5단계 규칙 스위치 전체(시험에서 한꺼번에 끄고 하나씩 켜 보는 데 쓴다)
 STEP5_RULES = ("factory_needs_ctor", "override_weak", "class_reg_needs_ctor", "ref_weak", "arg_weak", "nested_weak",
@@ -118,6 +120,9 @@ STEP5_RULES = ("factory_needs_ctor", "override_weak", "class_reg_needs_ctor", "r
 # 웹 라우트를 등록하는 데코레이터 메서드 이름(FastAPI·Starlette·Flask·Sanic·aiohttp 등에서 흔한 것)
 ROUTE_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace", "route", "api_route",
                  "websocket", "websocket_route"}
+# 모듈 수준 객체의 메서드에 변수(객체)를 넘길 때 "등록"으로 볼 메서드 이름의 앞부분(app.include_router(router) 등)
+REGISTER_PREFIXES = ("add", "register", "include", "mount", "attach", "install", "use", "bind", "connect", "subscribe",
+                     "on_", "route", "hook", "plug", "append", "extend", "insert", "set_handler")
 # 속성 값을 바꾸는 메서드 — self.x.append(...)는 self.x에 "쓰기"로 본다(데이터 흐름 추정)
 MUTATORS = {"append", "extend", "insert", "add", "update", "setdefault", "__setitem__", "appendleft", "put"}
 
@@ -130,6 +135,23 @@ def is_skipped(path):
     if any(p in SKIP_DIRS or p.startswith("example") for p in parts[:-1]):
         return True
     return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
+def is_seed_skipped(path):
+    """시작점을 고를 때 뺄 고친 파일인가 — **파일 이름이 시험 파일일 때만**(test_*.py·*_test.py·conftest.py).
+    폴더 이름(tests·examples·samples …)으로는 빼지 않는다. 그 폴더가 설치되지 않는다고 확실하면 색인(_not_installed)에서
+    이미 빠져 시작점이 생기지 않고, 설치되거나 모르면 사용자가 쓸 수 있는 코드라 시작점으로 남겨야 한다
+    (본시험 뒤 결정: 폴더 이름만 보고 빼면 배포되는 samples 같은 폴더의 수정이 조용히 빠진다)."""
+    name = path.rsplit("/", 1)[-1]
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
+def diff_patch(old_src, new_src):
+    """두 글자 → GitHub API patch와 같은 모양의 hunk 글자. GitHub가 큰 커밋에서 patch를 비워 줄 때
+    고치기 전·후 소스로 직접 만든다(본시험: 비어 온 patch를 조용히 건너뛰어 시작점을 잃을 뻔함)."""
+    import difflib
+    lines = difflib.unified_diff((old_src or "").splitlines(keepends=True), (new_src or "").splitlines(keepends=True), n=3)
+    return "".join(x if x.endswith("\n") else x + "\n" for x in lines if not x.startswith(("---", "+++")))
 
 
 def _is_devname(top):
@@ -370,7 +392,149 @@ def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True):
                 parents = [f"{c}.{name}" for c in _ancestors(old_idx, d.parent) if f"{c}.{name}" in old_idx.defs]
                 if parents or (name.startswith("__") and name.endswith("__")) or name in old_idx.attr_names():
                     seeds |= set(parents) | {d.parent}
+    # 모듈 수준 이름이 다른 것을 가리키게 바뀐 수정 — import 줄을 지우거나 바꿈, 또는 고치기 전 import·내장 이름과 같은
+    # 이름의 함수·클래스를 새로 정의(본시험 진짜 누락: 가져다 쓰던 escape import를 지우고 같은 이름 함수를 직접 만듦).
+    # 그 이름을 쓰는 정의의 코드는 한 글자도 안 바뀌었는데 실행되는 것이 바뀐다 → 같은 파일에서 그 이름을 읽는 정의를 시작점으로
+    # 가리키는 대상이 실제로 바뀐 이름만 본다 — import 줄에 이름을 덧붙이거나 줄을 옮기기만 한 것은 바뀐 게 아니다
+    # (처음엔 바뀐 import 줄의 이름 전부를 봤다가 정답 20건에서 시작점이 14 → 25로 부풀어 좁힘)
+    mo, mn = _mod_of(old_idx, old_path), (_mod_of(new_idx, new_path) if new_idx is not None else None)
+    if old_side and mo and mn:
+        ob = _module_bindings(old_idx.trees[mo][1], mo, old_idx.trees[mo][2])
+        nb = _module_bindings(new_idx.trees[mn][1], mn, new_idx.trees[mn][2])
+        rebound = {k for k in ob.keys() | nb.keys() if ob.get(k) != nb.get(k)}
+        if rebound:
+            seeds |= _name_readers(old_idx, old_path, rebound)
     return seeds
+
+
+def _mod_of(idx, path):
+    return next((m for m, (p, _, _) in idx.trees.items() if p == path), None)
+
+
+def _toplevel_stmts(body):
+    """모듈 최상위에서 import 때 실행되는 문장(if·try·with 안 포함, 함수·클래스 몸통 제외)."""
+    for s in body:
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield s
+        for field in ("body", "orelse", "finalbody"):
+            yield from _toplevel_stmts(getattr(s, field, None) or [])
+        for h in getattr(s, "handlers", None) or []:
+            yield from _toplevel_stmts(h.body)
+
+
+def _module_bindings(tree, mod, is_pkg):
+    """모듈 최상위(if·try 안 포함)에서 import·def·class가 묶는 이름 → 무엇을 가리키나(import면 경로, 정의면 "정의")."""
+    out = {}
+
+    def walk(body):
+        for s in body:
+            if isinstance(s, (ast.Import, ast.ImportFrom)):
+                out.update({k: v for k, v in _import_targets(s, mod, is_pkg).items() if k != "*"})
+            elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                out[s.name] = "정의"
+            else:
+                for field in ("body", "orelse", "finalbody"):
+                    walk(getattr(s, field, None) or [])
+                for h in getattr(s, "handlers", None) or []:
+                    walk(h.body)
+    walk(tree.body)
+    return out
+
+
+def _reads_name(node, names, own_scope=True):
+    """노드 안에서 names 중 하나를 읽는가. 함수면 그 함수의 매개변수·지역 대입으로 가린 이름은 뺀다."""
+    hidden = set()
+    if own_scope and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        a = node.args
+        hidden |= {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}
+        hidden |= {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    return any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in names and n.id not in hidden
+               for n in ast.walk(node))
+
+
+def _param_conds(test, branch, params):
+    """if 조건식 → 매개변수를 바로 검사하는 조건 목록(이 가지에 들어오려면 모두 참이어야 함). 모르는 모양은 빼고(조건 없음 = 들어올 수 있음).
+    조건: ("none", p, 참이어야 하는가) — p is None / ("truthy", p, …) — if p / ("eq", p, …, 값) — p == 값"""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return _param_conds(test.operand, not branch, params)
+    if isinstance(test, ast.BoolOp):
+        # and의 참 쪽, or의 거짓 쪽만 조건 여럿을 모두 만족해야 한다. 나머지 조합은 따지지 않는다
+        if (isinstance(test.op, ast.And) and branch) or (isinstance(test.op, ast.Or) and not branch):
+            return [c for v in test.values for c in _param_conds(v, branch, params)]
+        return []
+    if isinstance(test, ast.Name) and test.id in params:
+        return [("truthy", test.id, branch)]
+    if (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.left, ast.Name) and test.left.id in params
+            and isinstance(test.comparators[0], ast.Constant)):
+        op, c = test.ops[0], test.comparators[0].value
+        if isinstance(op, (ast.Is, ast.IsNot)) and c is None:
+            return [("none", test.left.id, branch if isinstance(op, ast.Is) else not branch)]
+        if isinstance(op, (ast.Eq, ast.NotEq)):
+            return [("eq", test.left.id, branch if isinstance(op, ast.Eq) else not branch, c)]
+    return []
+
+
+def _call_consts(fn, call, bound):
+    """호출 → {불리는 함수의 매개변수: 글자 그대로 정해지는 값}(넘긴 상수, 안 넘겼으면 상수 기본값). 값을 모르는 매개변수는 넣지 않는다.
+    *args·**kwargs로 넘기면 무엇이 어디로 가는지 모른다 → None(따지지 않음)."""
+    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return None
+    a = fn.args
+    pos = a.posonlyargs + a.args
+    if bound and pos and not any((_dotted(d) or "").rsplit(".", 1)[-1] == "staticmethod" for d in fn.decorator_list):
+        pos = pos[1:]                                    # obj.m(…)·cls.m(…) — 첫 매개변수(self·cls)는 넘긴 인자가 아니다
+    out = {}
+    for p, dv in zip(pos[len(pos) - len(a.defaults):] if a.defaults else [], a.defaults):
+        if isinstance(dv, ast.Constant):
+            out[p.arg] = dv.value
+    for p, dv in zip(a.kwonlyargs, a.kw_defaults):
+        if isinstance(dv, ast.Constant):
+            out[p.arg] = dv.value
+    given = list(zip(pos, call.args)) + [(next((p for p in pos + a.kwonlyargs if p.arg == k.arg), None), k.value)
+                                         for k in call.keywords]
+    for p, v in given:
+        if p is None:
+            continue
+        if isinstance(v, ast.Constant):
+            out[p.arg] = v.value
+        else:
+            out.pop(p.arg, None)
+    return out
+
+
+def _conds_possible(conds, consts):
+    """조건 묶음이 그 값들로 참이 될 수 있는가. 값을 모르는 매개변수의 조건은 참일 수 있다고 본다."""
+    for c in conds:
+        kind, p, want = c[0], c[1], c[2]
+        if consts is None or p not in consts:
+            continue
+        v = consts[p]
+        got = v is None if kind == "none" else bool(v) if kind == "truthy" else v == c[3]
+        if got != want:
+            return False
+    return True
+
+
+def _name_readers(idx, path, names):
+    """같은 파일에서 names를 읽는 정의(함수·메서드, 클래스 몸통, 모듈 최상위 코드면 모듈)."""
+    out = set()
+    mod = _mod_of(idx, path)
+    for d in idx.defs.values():
+        if d.path != path or d.node is None:
+            continue
+        if d.kind in ("function", "method") and _reads_name(d.node, names):
+            out.add(d.qname)
+        elif d.kind == "class" and any(_reads_name(s, names, own_scope=False) for s in d.node.body
+                                       if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))):
+            out.add(d.qname)
+    compound = (ast.Import, ast.ImportFrom, ast.If, ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)
+    if mod and any(_reads_name(s, names, own_scope=False) for s in _toplevel_stmts(idx.trees[mod][1].body)
+                   if not isinstance(s, compound)):    # 묶음 문장은 안쪽 문장이 따로 나온다(안의 함수 몸통까지 보지 않게)
+        out.add(mod)
+    return out & set(idx.defs)
 
 
 def dist_roots(all_paths):
@@ -579,6 +743,8 @@ class Edge:
         """강한 연결인가: 확정 호출, import(모듈 최상위 코드를 실행), 또는 함수·메서드를 값으로 넘기는 등록.
         클래스를 값으로 넘기는 것은 약하다."""
         if (self.how == "override" and FEATURES["override_weak"]) or (self.nested and FEATURES["nested_weak"]):
+            return False
+        if self.how == "reg_data":               # 등록이 아닌 메서드에 데이터를 넘김 — 실행된다고 확신할 수 없다
             return False
         return self.kind == "resolved" and (self.how in ("call", "import") or target_kind in ("function", "method", "variable"))
 
@@ -795,6 +961,8 @@ class Index:
         # 클래스를 모르는 객체의 특수 메서드 사용(x[k], a + b, float(x) …) → {특수 메서드 이름: 쓰는 정의}.
         # 같은 이름 메서드 전부와의 추정 연결과 같지만, x[k]처럼 어디에나 있는 문법이라 연결을 다 만들지 않고 추적 때 꺼내 쓴다
         self.dunder_users = defaultdict(set)
+        # (불리는 함수, 부르는 정의) → [(부르는 곳이 놓인 분기 조건, 넘긴 글자 그대로의 값 {매개변수: 값} 또는 None)] — const_branch
+        self.callsites = defaultdict(list)
         self.trees = {}
         self.stub_returns = {}                  # .pyi에 적힌 반환 타입(정의 qname → 타입 경로)
         self.unparsed = []                      # 문법 오류로 읽지 못한(또는 분석이 멈춘) 모듈 파일 — 그 안의 경로를 놓쳤을 수 있다
@@ -838,6 +1006,12 @@ class Index:
             self._lazy_tables(mod, tree, is_pkg)
             self._lazy_attach(mod, tree, is_pkg)
         self._expand_stars()
+        # 패키지 __init__이 하위 모듈과 같은 이름을 다른 것으로 묶음(from .ask import ask) → {하위 모듈: 그 이름이 가리키는 것}.
+        # 파이썬에서 pkg.ask 속성은 마지막에 묶인 함수다 — 이 이름을 부르는 호출을 모듈 최상위 코드 실행으로 잇지 않는다
+        # (본시험 잘못 연결). 모듈을 import하는 연결(_import_edges)은 resolve를 쓰지 않아 그대로다
+        self._shadow = {f"{p}.{name}": t for p, (_, _, is_pkg) in self.trees.items() if is_pkg
+                        for name, t in self.imports.get(p, {}).items()
+                        if isinstance(t, str) and f"{p}.{name}" in self.trees and t != f"{p}.{name}"}
         for mod, (path, tree, is_pkg) in self.trees.items():
             self._resolve_bases(mod, tree)
         self._class_aliases()
@@ -1314,9 +1488,13 @@ class Index:
     # ── 3. 경로 풀기 ─────────────────────────────────────
     def resolve(self, dotted, _seen=None):
         """'gradio.Blocks' 같은 경로 → 실제 정의 qname(재노출·별칭·반환 타입·속성 타입을 따라감). 못 풀면 None."""
-        if dotted in self.defs:
-            return dotted
         _seen = _seen or set()
+        if dotted in self.defs:
+            alt = getattr(self, "_shadow", {}).get(dotted)
+            if alt and alt not in _seen:          # 같은 이름으로 다시 묶인 하위 모듈 → 묶인 것(위 _shadow)
+                _seen.add(dotted)
+                return self.resolve(alt, _seen) or dotted
+            return dotted
         if dotted in _seen or len(_seen) > 30:
             return None
         _seen.add(dotted)
@@ -1743,6 +1921,7 @@ class _RefVisitor(ast.NodeVisitor):
         self.calls_only = False                  # import 때 실행되는 식: 호출은 그대로, 이름을 담기만 한 것은 약하게(import_refs)
         self.import_refs = False
         self.annotated = set()                   # 타입 표시로 클래스를 정한 매개변수
+        self.guards = []                         # 지금 읽는 문장을 감싼 if 조건 [(조건식, 참 쪽인가)] — const_branch
 
     def _how(self, node):
         if id(node) in self.calls:
@@ -1819,6 +1998,8 @@ class _RefVisitor(ast.NodeVisitor):
             self.visit(s)
 
     def visit_Call(self, node):
+        if FEATURES["const_branch"]:
+            self._record_callsite(node)
         f = node.func
         if (isinstance(f, ast.Attribute) and f.attr in ("format", "format_map") and isinstance(f.value, ast.Constant)
                 and isinstance(f.value.value, str)
@@ -2041,8 +2222,14 @@ class _RefVisitor(ast.NodeVisitor):
             if not dotted or dotted.split(".")[0] in self.local_names:
                 continue
             q = idx._resolve_in_scope(self.mod, dotted, self.local_imports)
-            if q and idx.defs[q].kind in ("function", "method", "variable", "class"):
+            if q and idx.defs[q].kind in ("function", "method", "class"):
                 idx._link(q, recv, "resolved", "arg")
+            elif q and idx.defs[q].kind == "variable":
+                # 변수(객체·데이터)를 넘긴 경우: 등록처럼 보이는 메서드(include_router·add_middleware·mount 등)일 때만 강하게 잇는다.
+                # 그 밖의 메서드(S.convert(x)·ZZ.from_sympy(x))에 데이터를 넘긴 것까지 "S가 x를 실행에 쓴다"로 이으면
+                # 없는 실행 경로가 생긴다(본시험 잘못 연결 3개) → 지우지 않고 약한 연결로 남긴다
+                verb = node.func.attr.lower()
+                idx._link(q, recv, "resolved", "arg" if verb.startswith(REGISTER_PREFIXES) else "reg_data")
 
     def visit_Compare(self, node):
         for op, right in zip(node.ops, node.comparators):
@@ -2081,9 +2268,57 @@ class _RefVisitor(ast.NodeVisitor):
             self._truth(cond)
         self.generic_visit(node)
 
+    def _visit_comp(self, node):
+        """[f(i) for i in …]의 i는 대괄호 안에서만 산다(파이썬 3) — 바깥의 같은 이름 변수로 잇지 않는다.
+        함수 안에서는 원래 지역 이름으로 모였고, 모듈 최상위 변수의 값에서 바깥 변수로 잘못 잇던 것을 막는다(본시험 잘못 연결).
+        평범한 for 문 변수는 반복 뒤에도 남으므로 그대로 둔다."""
+        names = {n.id for g in node.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)}
+        saved = self.local_names
+        self.local_names = saved | names
+        try:
+            self.generic_visit(node)
+        finally:
+            self.local_names = saved
+
+    visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _visit_comp
+
     def visit_If(self, node):
         self._truth(node.test)
-        self.generic_visit(node)
+        if not FEATURES["const_branch"] or not isinstance(node, ast.If):
+            self.generic_visit(node)
+            return
+        self.visit(node.test)
+        for branch, body in ((True, node.body), (False, node.orelse)):
+            self.guards.append((node.test, branch))
+            try:
+                for s in body:
+                    self.visit(s)
+            finally:
+                self.guards.pop()
+
+    def _site_guard(self):
+        """지금 위치를 감싼 if 조건 중 이 함수의 매개변수를 바로 검사하는 것만 — (종류, 매개변수, 참이어야 하는가[, 값]) 묶음."""
+        root = self.root
+        if not isinstance(root, (ast.FunctionDef, ast.AsyncFunctionDef)) or not self.guards:
+            return ()
+        a = root.args
+        params = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs}
+        out = []
+        for test, branch in self.guards:
+            out += _param_conds(test, branch, params)
+        return tuple(out)
+
+    def _record_callsite(self, node):
+        """부르는 곳 기록(const_branch): 불리는 함수를 이름으로 풀 수 있을 때만. 못 풀면 기록하지 않는다(따지지 않음)."""
+        d = _dotted(node.func)
+        if not d or d.split(".")[0] in self.local_names | self.self_names:
+            return
+        q = self.idx._resolve_in_scope(self.mod, d, self.local_imports)
+        fn = self.idx.defs.get(q)
+        if fn is None or fn.kind not in ("function", "method"):
+            return
+        bound = fn.kind == "method" and isinstance(node.func, ast.Attribute)
+        self.idx.callsites[(q, self.user)].append((self._site_guard(), _call_consts(fn.node, node, bound)))
 
     visit_While = visit_If
     visit_IfExp = visit_If
@@ -2212,7 +2447,10 @@ class _RefVisitor(ast.NodeVisitor):
 
     def visit_BinOp(self, node):
         n = BINOP_DUNDER.get(type(node.op))
-        if n:
+        str_fmt = isinstance(node.op, ast.Mod) and isinstance(node.left, (ast.JoinedStr, ast.Constant)) \
+            and isinstance(getattr(node.left, "value", ""), str)
+        if n and not str_fmt:
+            # "형식 %s" % x는 str이 처리한다 — x의 __rmod__는 불리지 않는다(본시험 잘못 연결). 아래 __str__·__repr__만 잇는다
             self._dunder(f"__{n}__", node.left)
             self._dunder(f"__r{n}__", node.right)
         if isinstance(node.op, ast.Mod) and not (isinstance(node.left, ast.Constant) and isinstance(node.left.value, (int, float))):
@@ -2454,7 +2692,8 @@ class Trace:
 def _edge_label(e):
     if e.kind == "resolved":
         return {"call": "호출", "import": "import 실행", "override": "재정의", "arg": "인자로 넘김",
-                "type_import": "TYPE_CHECKING import", "route": "라우트 등록"}.get(e.how, "값으로 참조")
+                "type_import": "TYPE_CHECKING import", "route": "라우트 등록",
+                "reg_data": "메서드에 값 넘김"}.get(e.how, "값으로 참조")
     return ({"guess": "추정", "string": "문자열경로", "string_name": "문자열이름", "annotation": "타입표시",
              "import_ref": "import 참조", "patch": "덮어쓰기",
              "alt_import": "대체import"}.get(e.kind, e.kind) + f"({e.fanout})")
@@ -2707,7 +2946,12 @@ def trace(idx, seeds, max_fanout=None):
         # 보통 메서드(생성자가 아닌 것)를 고쳐서 닿은 클래스와 그 하위 클래스·별칭 — 객체를 쓰는 사용자가 그 메서드를
         # 불러야 실행된다. 이 클래스의 객체반환함수는 약한 연결로 둔다(factory_needs_ctor). 다른 강한 길로도 닿으면 해제
         obj_only = set()
+        cond_of = {}                             # 강한 길로 닿은 정의 → 시작점에 닿으려면 참이어야 하는 자기 매개변수 조건들(None = 조건 없음)
         for s in seeds:
+            if only_strong is True and FEATURES["test_weak"] and _is_example(idx.defs[s].path):
+                # 시험·예제 폴더 이름인데 설치 여부를 몰라 색인에 남은 파일의 시작점 — 지우지 않고 판단 불가에서만 출발
+                # (본시험 뒤 폴더 규칙을 이름 대신 설치 여부로 바꾸자 옛 저장소의 tests/ 시험 함수가 즉시 조치로 나옴)
+                continue
             out[s] = (0, None, "시작")
             q.append(s)
         while q:
@@ -2739,6 +2983,37 @@ def trace(idx, seeds, max_fanout=None):
                     elif n in obj_only and not new_obj:
                         obj_only.discard(n)      # 다른 강한 길(생성자·호출 등)로도 닿음 → 객체반환함수를 다시 강하게 따라가도록 한 번 더 펼친다
                         q.append(n)
+            alt_of = {}
+            if only_strong is True and FEATURES["const_branch"]:
+                # cur가 시작점에 닿는 게 cur 매개변수 조건(if rational is None:) 아래에서뿐이면, cur를 부르는 곳이 넘긴 상수로
+                # 그 조건이 모두 거짓일 때 그 호출은 약한 연결로 내린다(지우지 않음 — 판단 불가에는 남는다).
+                # 부르는 쪽 n도 자기 매개변수 조건 아래에서만 cur를 부르면 그 조건을 n의 조건으로 넘겨 한 단계씩 따진다
+                fixed = []
+                for n, s, lab in raw:
+                    alt = None
+                    sites = idx.callsites.get((cur, n)) if s and lab == "호출" else None
+                    if sites:
+                        mine = cond_of.get(cur)
+                        ok = [g for g, consts in sites if mine is None or any(_conds_possible(c, consts) for c in mine)]
+                        if not ok:
+                            s = False
+                        elif all(ok):                    # 모든 부르는 곳이 n의 매개변수 조건 아래 → 그 조건들 중 하나가 참이어야 닿음
+                            alt = list(dict.fromkeys(ok))
+                    fixed.append((n, s, lab))
+                    if s:
+                        if alt is None or alt_of.get(n, ()) is None:
+                            alt_of[n] = None             # 조건 없이 닿는 길이 하나라도 있음
+                        else:
+                            alt_of[n] = alt_of.get(n, []) + alt
+                raw = fixed
+                for n, alt in alt_of.items():
+                    if n not in out:
+                        cond_of[n] = alt
+                    elif cond_of.get(n) is not None and n not in seeds:
+                        merged = None if alt is None else list(dict.fromkeys(cond_of[n] + alt))
+                        if merged != cond_of[n]:
+                            cond_of[n] = merged          # 다른 길(조건 없음·다른 조건)로도 닿음 → 부르는 곳을 다시 따진다
+                            q.append(n)
             steps = [(n, strong, lab) for n, strong, lab in raw if (strong or not only_strong) and n in idx.defs]
             if only_strong is None:              # clean: 우연일 수 있는 연결 빼기
                 steps = [x for x in steps if not (x[2].startswith(GUESS_LABELS) and not x[2].endswith("(1)"))]

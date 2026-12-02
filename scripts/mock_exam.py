@@ -30,7 +30,8 @@ import measure_entrypoints as m  # noqa: E402
 from analyze_osv import github_headers  # noqa: E402
 from external_data import EXT, RAW, SPLITS  # noqa: E402
 from onlywhatmatters import entrypoints as ep  # noqa: E402
-from onlywhatmatters.entrypoints import DIST_MARKERS, Index, is_skipped, patch_seeds, select_files, trace  # noqa: E402
+from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, diff_patch, is_seed_skipped, is_skipped,  # noqa: E402
+                                         patch_seeds, select_files, trace)
 
 m.SRC_DIR = EXT / "work" / "src"                 # 소스 캐시를 OneDrive 밖으로
 WORK = EXT / "work" / "mock"
@@ -64,7 +65,7 @@ def analyze_commit(owner, repo, sha, pkg, H):
     # 고친 후 쪽은 바뀐 파일만 색인한다(모듈 이름은 전체 경로로 정함) — 시작점 계산에는 그 파일의 정의 범위만 쓴다
     new_idx = Index({p: s for p, s in new_files.items() if p in changed or p.rsplit("/", 1)[-1] in DIST_MARKERS},
                     all_paths=list(new_files))
-    seeds, non_py, unnamed = set(), [], []
+    seeds, non_py, unnamed, no_patch = set(), [], [], []
     for f in meta.get("files", []):
         fn = f["filename"]
         if fn.lower().endswith(DOC):
@@ -72,14 +73,23 @@ def analyze_commit(owner, repo, sha, pkg, H):
         if not fn.endswith(".py"):
             non_py.append(fn)
             continue
-        if is_skipped(fn) or not f.get("patch"):
+        if is_seed_skipped(fn):
             continue
+        prev = f.get("previous_filename", fn)
+        patch = f.get("patch") or ""
+        if not patch:
+            # GitHub API는 큰 커밋·큰 파일이면 patch를 비워 준다 → 고치기 전·후 소스로 직접 만든다. 소스도 없으면 기록(판단 불가 근거)
+            if prev in old_files or fn in new_files:
+                patch = diff_patch(old_files.get(prev, ""), new_files.get(fn, ""))
+            else:
+                no_patch.append(fn)
+                continue
         if fn in old_idx.unnamed:
             unnamed.append(fn)
-        seeds |= patch_seeds(old_idx, new_idx, f.get("previous_filename", fn), fn, f["patch"], old_side=f["status"] != "added")
+        seeds |= patch_seeds(old_idx, new_idx, prev, fn, patch, old_side=f["status"] != "added")
     t = trace(old_idx, seeds)
     return {"sha": meta["sha"], "parent": parent, "old_idx": old_idx, "old_files": old_files, "new_files": new_files,
-            "trace": t, "seeds": seeds, "non_py": non_py, "unnamed": unnamed, "files": meta.get("files", [])}
+            "trace": t, "seeds": seeds, "non_py": non_py, "unnamed": unnamed, "no_patch": no_patch, "files": meta.get("files", [])}
 
 
 def test_funcs(src):
@@ -235,6 +245,7 @@ def case_result(rs, extra=None, curated=None):
     out["seeds"] = sorted(set().union(*(r["seeds"] for r in ok)))
     out["non_py"] = sorted(set().union(*(r["non_py"] for r in ok)))
     out["unnamed"] = sorted(set().union(*(r["unnamed"] for r in ok)))
+    out["no_patch"] = sorted(set().union(*(r.get("no_patch", []) for r in ok)))   # 고친 내용을 못 받은 파일(판단 불가 근거)
     out["unparsed"] = sorted(set().union(*(r["old_idx"].unparsed for r in ok)))
     out["candidates"] = {"즉시": len(set().union(*(r["trace"].strong for r in ok))),
                          "판단불가까지": len(set().union(*(r["trace"].reached for r in ok)))}
@@ -246,7 +257,7 @@ def case_result(rs, extra=None, curated=None):
         out["curated"] = {n: (min((grade(x, ok) for x in (q if isinstance(q, tuple) else (q,))), key=rank.index) if q
                               else "이름 못 찾음") for n, q in curated}
     changed_py = {f["filename"] for r in ok for f in r["files"] if f["filename"].endswith(".py") and not is_skipped(f["filename"])}
-    if not out["seeds"] and changed_py & set(out["unparsed"]):
+    if not out["seeds"] and (changed_py & set(out["unparsed"]) or out["no_patch"]):
         out["status"] = "고친 파일 못 읽음"         # 파이썬 2 등 — 엔진은 읽지 못한 파일이 있으면 판단 불가로 올린다(D-021)
     elif not out["seeds"]:
         out["status"] = "시작점 없음"

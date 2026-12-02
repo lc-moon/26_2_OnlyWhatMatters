@@ -394,6 +394,66 @@ class InsertedLines(unittest.TestCase):
         self.assertIn("pkg.m.b", self.seeds(new, patch))
 
 
+class RebindingSeeds(unittest.TestCase):
+    """본시험 진짜 누락: import 줄을 지우고 같은 이름 함수를 직접 만든 수정 — 그 이름을 쓰는 정의가 시작점(본시험 뒤 수정)."""
+    OLD = ("from xml.sax.saxutils import escape\n\n\nclass Server:\n    def render(self, req):\n        return escape(req)\n\n"
+           "    def other(self, escape):\n        return escape\n\n\ndef unrelated():\n    return 1\n")
+    NEW = ("class Server:\n    def render(self, req):\n        return escape(req)\n\n"
+           "    def other(self, escape):\n        return escape\n\n\ndef unrelated():\n    return 1\n\n\n"
+           "def escape(data):\n    return data.replace('\"', '&quot;')\n")
+
+    def seeds(self, old, new):
+        from onlywhatmatters.entrypoints import diff_patch
+        oi, ni = Index({**BASE, "pkg/m.py": old}), Index({**BASE, "pkg/m.py": new})
+        return patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", diff_patch(old, new))
+
+    def test_removed_import_seeds_its_readers(self):
+        s = self.seeds(self.OLD, self.NEW)
+        self.assertIn("pkg.m.Server.render", s)
+        self.assertNotIn("pkg.m.Server.other", s)       # 매개변수로 가린 같은 이름
+        self.assertNotIn("pkg.m.unrelated", s)
+
+    def test_new_function_shadowing_builtin(self):
+        old = "def load(p):\n    return open(p)\n"
+        new = "def load(p):\n    return open(p)\n\n\ndef open(p):\n    return safe_open(p)\n"
+        self.assertIn("pkg.m.load", self.seeds(old, new))
+
+    def test_import_line_extended_does_not_seed_old_name_readers(self):
+        old = "from json import loads\n\n\ndef a(s):\n    return loads(s)\n"
+        new = "from json import dumps, loads\n\n\ndef a(s):\n    return loads(s)\n"
+        self.assertEqual(set(), self.seeds(old, new))    # loads가 가리키는 것은 그대로다
+
+    def test_import_target_changed_seeds_readers(self):
+        old = "from json import loads\n\n\ndef a(s):\n    return loads(s)\n"
+        new = "from safejson import loads\n\n\ndef a(s):\n    return loads(s)\n"
+        self.assertEqual({"pkg.m.a"}, self.seeds(old, new))
+
+    def test_brand_new_helper_seeds_nothing_extra(self):
+        old = "def a():\n    return 1\n"
+        new = "def a():\n    return 1\n\n\ndef helper():\n    return 2\n"
+        self.assertEqual(set(), self.seeds(old, new))
+
+
+class SeedFileRules(unittest.TestCase):
+    def test_seed_in_test_folder_is_weak_start(self):
+        idx = Index({**BASE, "pkg/m.py": "def user():\n    return 1\n", "tests/helpers.py": "def check():\n    return 1\n"})
+        r = trace(idx, ["tests.helpers.check"])
+        self.assertIn("tests.helpers.check", r.reached)   # 지우지 않는다
+        self.assertNotIn("tests.helpers.check", r.strong)
+
+    def test_folder_name_alone_does_not_skip(self):
+        from onlywhatmatters.entrypoints import is_seed_skipped
+        self.assertFalse(is_seed_skipped("pkg/samples/loader.py"))   # 배포될 수 있는 폴더 — 색인이 설치 여부로 거른다
+        self.assertTrue(is_seed_skipped("pkg/samples/test_loader.py"))
+        self.assertTrue(is_seed_skipped("conftest.py"))
+
+    def test_empty_patch_rebuilt_from_sources(self):
+        from onlywhatmatters.entrypoints import diff_patch
+        old, new = "def a():\n    return 1\n", "def a():\n    return 2\n"
+        oi, ni = Index({**BASE, "pkg/m.py": old}), Index({**BASE, "pkg/m.py": new})
+        self.assertEqual({"pkg.m.a"}, patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", diff_patch(old, new)))
+
+
 class CrashGuards(unittest.TestCase):
     def test_base_alias_from_call_attribute(self):
         # _Distribution = get_dist().Distribution 처럼 이름 경로가 아닌 별칭을 부모로 써도 색인이 멈추지 않는다
@@ -546,3 +606,72 @@ class PlainSubmoduleImport(unittest.TestCase):
                      "pkg/api.py": "import pkg.boot\n"})
         t = trace(idx, ["pkg.m.vuln"])
         self.assertIn("pkg.api", t.strong)
+
+
+class ExamFalseLinks(unittest.TestCase):
+    """본시험 감사에서 "잘못"(소스에 없는 연결)으로 나온 네 종류 — 즉시 조치로 이어지면 안 된다(본시험 뒤 수정)."""
+
+    def test_comprehension_variable_is_not_module_variable(self):
+        src = VULN + "names = [str(i) for i in 'abc']\ni = vuln()\n"
+        idx, r = run(src, seed="pkg.m.vuln")
+        self.assertIn("pkg.m.i", r.strong)
+        self.assertNotIn("pkg.m.names", r.reached)       # 대괄호 안 i는 아래 모듈 변수 i가 아니다
+
+    def test_for_loop_variable_still_module_level(self):
+        # 평범한 for 문은 바깥 이름을 그대로 쓴다 — 바깥 i를 읽는 코드와 잇는 기존 동작 유지
+        src = VULN + "i = vuln()\nfor k in 'ab':\n    print(i)\n"
+        idx, r = run(src, seed="pkg.m.vuln")
+        self.assertIn("pkg.m", r.reached)
+
+    def test_data_passed_to_non_registration_method_is_weak(self):
+        src = VULN + "class Reg:\n    def convert(self, v):\n        return v\n\n\nR = Reg()\nx = vuln()\n\n\ndef f():\n    return R.convert(x)\n"
+        idx, r = run(src, seed="pkg.m.vuln")
+        self.assertNotIn("pkg.m.R", r.strong)            # R이 x를 실행에 쓰는 게 아니다
+        self.assertIn("pkg.m.f", r.strong)               # f는 x를 실제로 읽는다
+
+    def test_object_passed_to_registration_method_stays_strong(self):
+        src = VULN + "class App:\n    def include_router(self, r):\n        pass\n\n\napp = App()\nrouter = vuln()\napp.include_router(router)\n"
+        idx, r = run(src, seed="pkg.m.vuln")
+        self.assertIn("pkg.m.app", r.strong)
+
+    def test_function_shadowing_submodule(self):
+        # pkg/sub/__init__.py가 from .ask import ask로 하위 모듈 이름을 함수로 다시 묶는다 → ask(…) 호출은 함수
+        extra = {"pkg/sub/__init__.py": "from .ask import ask\n",
+                 "pkg/sub/ask.py": "from pkg.m import vuln\nX = vuln()\n\n\ndef ask(q):\n    return q\n"}
+        src = VULN + "def g():\n    from pkg.sub import ask\n    return ask(1)\n"
+        idx, r = run(src, seed="pkg.m.vuln", extra=extra)
+        self.assertNotIn("pkg.m.g", r.strong)            # ask 함수를 부를 뿐, ask 모듈 최상위 코드(X = vuln())를 실행하지 않는다
+
+    def test_string_format_percent_is_not_rmod(self):
+        src = ("class Num:\n    def __rmod__(self, o):\n        return vuln()\n\n\n" + VULN +
+               "def check(x):\n    v = Num()\n    raise ValueError('bad: %s' % v)\n")   # v의 클래스를 아는 경우(확정 연결이 생기던 모양)
+        idx, r = run(src, seed="pkg.m.Num.__rmod__")
+        self.assertNotIn("pkg.m.check", r.strong)
+
+
+class ConstBranch(unittest.TestCase):
+    """부르는 곳이 넘긴 상수로는 들어갈 수 없는 분기 → 즉시 조치가 아니라 판단 불가(지우지 않음). 본시험 감사 과대."""
+    SRC = (VULN + "def simplify(e, rational=None):\n    if rational is None:\n        vuln()\n    return e\n\n\n"
+           "def never(e):\n    return simplify(e, rational=False)\n\n\n"
+           "def maybe(e):\n    return simplify(e)\n\n\n"
+           "def passthru(e, r):\n    return simplify(e, rational=r)\n")
+
+    def test_constant_blocks_branch(self):
+        idx, r = run(self.SRC)
+        self.assertIn("pkg.m.simplify", r.strong)
+        self.assertNotIn("pkg.m.never", r.strong)
+        self.assertIn("pkg.m.never", r.reached)           # 지우지 않는다
+        self.assertIn("pkg.m.maybe", r.strong)            # 기본값 None이면 들어간다
+        self.assertIn("pkg.m.passthru", r.strong)         # 값을 모르면 확실한 쪽 그대로
+
+    def test_condition_passed_up_one_level(self):
+        src = self.SRC + "\n\ndef outer(e, fast=True):\n    if not fast:\n        return simplify(e)\n    return e\n\n\ndef top():\n    return outer(1)\n"
+        idx, r = run(src)
+        self.assertIn("pkg.m.outer", r.strong)
+        self.assertNotIn("pkg.m.top", r.strong)           # fast=True(기본값)면 simplify를 부르지 않는다
+        self.assertIn("pkg.m.top", r.reached)
+
+    def test_unconditional_call_elsewhere_keeps_strong(self):
+        src = VULN + "def f(flag=False):\n    if flag:\n        vuln()\n    vuln()\n\n\ndef g():\n    return f(False)\n"
+        idx, r = run(src)
+        self.assertIn("pkg.m.g", r.strong)
