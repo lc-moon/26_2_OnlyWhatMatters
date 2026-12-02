@@ -80,7 +80,7 @@ python scripts/analyze_osv.py --web-check    WEB 타입 커밋이 실제 수정 
 python scripts/review_candidates.py [번호…]   정답 작성용 자료를 data/review/에 생성 (CSV는 읽기만 함)
 python scripts/find_callers.py 저장소 커밋 패키지폴더 이름…   이름이 쓰인 곳을 패키지 전체에서 검색
 python scripts/show_answers.py               채운 정답과 남은 번호
-python scripts/measure_entrypoints.py [번호…] 진입점 코드 추적 재현율 측정 (결과는 data/entrypoints/)
+python scripts/measure_entrypoints.py [번호…] [--on=규칙,…] [--out=이름] 진입점 코드 추적 재현율 측정 (결과는 data/entrypoints/)
 python scripts/survey_dep_files.py           의존성 파일 형식 실측 (결과는 data/survey/에 저장, --refresh로 다시 수집, --refresh-general은 일반 묶음만)
 ```
 

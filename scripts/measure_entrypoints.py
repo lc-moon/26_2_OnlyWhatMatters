@@ -3,6 +3,7 @@
     py scripts/measure_entrypoints.py          20건 전부
     py scripts/measure_entrypoints.py 4 19     4·19번만 (CSV 행 순서, 1부터)
     py scripts/measure_entrypoints.py --off=registration,types  규칙을 끄고 측정(entrypoints.FEATURES)
+    py scripts/measure_entrypoints.py --on=override_weak --out=result_x  결과를 data/entrypoints/result_x.json에(여럿 동시 실행용)
     py scripts/measure_entrypoints.py --on=evidence_guess       기본으로 끈 규칙을 켜고 비교
 
 LLM은 부르지 않는다(비용 0). 수정 커밋 diff만 입력으로 받아 onlywhatmatters/entrypoints.py로 추적한다.
@@ -159,6 +160,8 @@ def main():
     with open(CANDIDATES_PATH, encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
     args = sys.argv[1:]
+    out_name = next((a.split("=", 1)[1] for a in args if a.startswith("--out=")), None)
+    args = [a for a in args if not a.startswith("--out=")]
     for a in [a for a in args if a.startswith(("--off", "--on"))]:
         for name in a.split("=", 1)[1].split(","):
             entrypoints.FEATURES[name] = a.startswith("--on")
@@ -167,7 +170,7 @@ def main():
     picks = [int(a) for a in args] or range(1, len(rows) + 1)
     headers = github_headers()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = OUT_DIR / "result.json"
+    out_path = OUT_DIR / f"{out_name or 'result'}.json"
     results = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
     for n in picks:
         row = rows[n - 1]
@@ -182,7 +185,8 @@ def main():
               + (f"  읽지 못한 파일 {len(r['unparsed'])}" if r.get("unparsed") else "")
               + (f"  이름 못 붙인 수정 파일 {len(r['unnamed_seed_files'])}" if r.get("unnamed_seed_files") else "")
               + (f"  .py밖 {len(r['non_py'])}" if r["non_py"] else ""), flush=True)
-    write_review(results)
+    if not out_name:                             # 동시 실행 때 검토 목록이 서로 덮어쓰지 않게 기본 실행에서만
+        write_review(results)
     summarize(results)
 
 
