@@ -59,6 +59,11 @@ def closure_callers(cg):
 
 def run_case(d):
     files, cg = load_case(d)
+    return score(files, cg)
+
+
+def score(files, cg):
+    """소스 {경로: 글자}와 정답 호출 그래프 {부르는 쪽: [불리는 쪽]}로 놓친 연결·지어낸 강한 연결을 잰다(CodeQL 변환에서도 씀)."""
     idx = Index(files)
     if idx.unparsed:
         return {"unparsed": True}
