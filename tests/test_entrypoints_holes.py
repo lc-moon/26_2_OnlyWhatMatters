@@ -435,17 +435,22 @@ class RebindingSeeds(unittest.TestCase):
 
 
 class SeedFileRules(unittest.TestCase):
-    def test_seed_in_test_folder_is_weak_start(self):
-        idx = Index({**BASE, "pkg/m.py": "def user():\n    return 1\n", "tests/helpers.py": "def check():\n    return 1\n"})
-        r = trace(idx, ["tests.helpers.check"])
-        self.assertIn("tests.helpers.check", r.reached)   # 지우지 않는다
-        self.assertNotIn("tests.helpers.check", r.strong)
+    def test_seed_in_test_folder_is_ordinary_seed(self):
+        # 폴더·파일 이름으로 시작점을 빼거나 약하게 하지 않는다(D-033) — 시험 코드 같은 무관한 시작점은 LLM 단계가 거른다
+        idx = Index({**BASE, "pkg/m.py": "def user():\n    return 1\n", "tests/test_helpers.py": "def check():\n    return 1\n"})
+        r = trace(idx, ["tests.test_helpers.check"])
+        self.assertIn("tests.test_helpers.check", r.strong)
 
-    def test_folder_name_alone_does_not_skip(self):
-        from onlywhatmatters.entrypoints import is_seed_skipped
-        self.assertFalse(is_seed_skipped("pkg/samples/loader.py"))   # 배포될 수 있는 폴더 — 색인이 설치 여부로 거른다
-        self.assertTrue(is_seed_skipped("pkg/samples/test_loader.py"))
-        self.assertTrue(is_seed_skipped("conftest.py"))
+    def test_foreign_source_by_file_type(self):
+        from onlywhatmatters.entrypoints import is_foreign_source
+        self.assertTrue(is_foreign_source("src/_speedups.c"))       # 파이썬 밖 프로그램 소스 → 정보 부족 근거
+        self.assertTrue(is_foreign_source("rust/src/lib.rs"))
+        self.assertTrue(is_foreign_source("pkg/templates/page.HTML"))
+        self.assertTrue(is_foreign_source("src/new_lang.zig"))     # 처음 보는 확장자도 정보 부족 쪽으로
+        self.assertFalse(is_foreign_source("README.txt"))           # 문서·데이터는 기록만
+        self.assertFalse(is_foreign_source("pkg/allowed_hosts.json"))
+        self.assertFalse(is_foreign_source("CHANGELOG"))
+        self.assertFalse(is_foreign_source("docs/logo.png"))
 
     def test_empty_patch_rebuilt_from_sources(self):
         from onlywhatmatters.entrypoints import diff_patch

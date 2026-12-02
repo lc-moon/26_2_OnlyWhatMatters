@@ -9,6 +9,7 @@
     py scripts/final_exam.py sample                         즉시 조치 감사 표본 40개(씨앗 20261130)
     py scripts/final_exam.py audit [--jobs N]               표본 → 감사 묶음(강한 경로·소스 위치)
     공통 선택: --work=폴더이름(결과 폴더, 기본 final) --tag=이름(감사 표본·묶음 파일 이름에 붙임)
+              --off=규칙,규칙: entrypoints.FEATURES를 끄고 실행(규칙 효과 비교용, 동시 실행 프로세스에도 적용)
               sample --per-case: 즉시 후보가 있는 사례에서 40건을 뽑아 사례마다 1개(한 패키지 몰림 방지, 본시험 뒤 참고 감사)
     절차와 판정·감사 지시문: docs/본시험_절차.md
 
@@ -40,11 +41,18 @@ import mock_exam as me  # noqa: E402
 import measure_entrypoints as m  # noqa: E402
 from analyze_osv import github_headers  # noqa: E402
 from external_data import EXT, SEALED, SPLITS, sha256  # noqa: E402
-from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, is_seed_skipped, patch_seeds,  # noqa: E402
+from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, is_foreign_source, patch_seeds,  # noqa: E402
                                          public_names, select_files, trace)
 
 WORK = EXT / "work" / "final"
 TAG = ""                                   # 감사 표본·묶음 파일 이름에 붙는 꼬리(--tag)
+OFF = ()                                   # 끄고 돌릴 엔진 규칙(--off)
+
+
+def _apply_off(off):
+    from onlywhatmatters.entrypoints import FEATURES
+    for k in off:
+        FEATURES[k] = False
 SEED = 20261130
 DATASETS = ("ghsa_b", "newcve_b", "vul4py", "swebench")
 
@@ -161,21 +169,19 @@ def analyze_patch(owner, repo, base, patch, test_patch, pkg, H):
     changed = [f["filename"] for f in fix if f["filename"].endswith(".py")]
     new_idx = Index({p: s for p, s in new_files.items() if p in changed or p.rsplit("/", 1)[-1] in DIST_MARKERS},
                     all_paths=list(new_files))
-    seeds, non_py, unnamed = set(), [], []
+    seeds, non_py, other, unnamed = set(), [], [], []
     for f in fix:                                 # 시작점은 고친 패치에서만(test_patch는 증거용)
         fn = f["filename"]
-        if fn.lower().endswith(me.DOC):
-            continue
         if not fn.endswith(".py"):
-            non_py.append(fn)
+            (non_py if is_foreign_source(fn) else other).append(fn)
             continue
-        if is_seed_skipped(fn) or not f["patch"] or f["status"] == "removed":
+        if not f["patch"] or f["status"] == "removed":
             continue
         if fn in old_idx.unnamed:
             unnamed.append(fn)
         seeds |= patch_seeds(old_idx, new_idx, f["previous_filename"], fn, f["patch"], old_side=f["status"] != "added")
     return {"sha": None, "parent": base, "old_idx": old_idx, "old_files": old_files, "new_files": new_files,
-            "trace": trace(old_idx, seeds), "seeds": seeds, "non_py": non_py, "unnamed": unnamed, "files": fix + tst}
+            "trace": trace(old_idx, seeds), "seeds": seeds, "non_py": non_py, "other_files": other, "unnamed": unnamed, "files": fix + tst}
 
 
 # ── 자료별 사례 ──────────────────────────────────────
@@ -245,7 +251,7 @@ def run(names, jobs=1):
         done_of[name] = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
         todo += [(name, *c) for c in cases(name, osv) if c[0] not in done_of[name]]
     print(f"할 사례 {len(todo)}건, 동시 {jobs}개", flush=True)
-    with ProcessPoolExecutor(max_workers=jobs) as ex:
+    with ProcessPoolExecutor(max_workers=jobs, initializer=_apply_off, initargs=(OFF,)) as ex:
         futs = {ex.submit(run_case, *t): (t[0], t[1]) for t in todo}
         for i, f in enumerate(as_completed(futs), 1):
             name, cid = futs[f]
@@ -523,7 +529,7 @@ def audit(jobs=1):
     for i, (name, cid, q) in enumerate(picks, 1):
         _, urls, pkg, _, _, row = info[(name, cid)]
         args.append((i, name, cid, q, urls, pkg, row))
-    with ProcessPoolExecutor(max_workers=jobs) as ex:
+    with ProcessPoolExecutor(max_workers=jobs, initializer=_apply_off, initargs=(OFF,)) as ex:
         items = [x for x in ex.map(_audit_one, *zip(*args)) if x]
     for b in range(0, len(items), 20):
         (WORK / f"audit{TAG}_batch{b // 20 + 1}.json").write_text(json.dumps(items[b:b + 20], ensure_ascii=False, indent=1), encoding="utf-8")
@@ -531,11 +537,14 @@ def audit(jobs=1):
 
 
 def main():
-    global WORK, TAG
+    global WORK, TAG, OFF
     a = sys.argv[1:]
     for x in a:
         if x.startswith("--work="):
             WORK = EXT / "work" / x.split("=", 1)[1]
+        elif x.startswith("--off="):
+            OFF = tuple(x.split("=", 1)[1].split(","))
+            _apply_off(OFF)
         elif x.startswith("--tag="):
             TAG = "_" + x.split("=", 1)[1]
     jobs = int(a[a.index("--jobs") + 1]) if "--jobs" in a else 1

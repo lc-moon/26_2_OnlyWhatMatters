@@ -110,7 +110,11 @@ FEATURES = {
                                   # 메서드→클래스·클래스 등록·객체반환함수를 강하게
     "returned_closure": False,    # 바깥 함수가 돌려주는 안쪽 함수(return loader·데코레이터의 wrapper)는 안쪽 함수 규칙에서 뺀다.
                                   # 꺼 둠: 바깥 함수는 안쪽 함수를 만들어 돌려줄 뿐 부르지 않는다 — 감사에서 늘어난 7개 모두 과대(D-030)
-    "test_weak": True,            # 시험·예제 파일의 정의로 가는 연결은 약한 연결 — 사용자가 가져다 쓰는 공개 이름이 아니다(빼지 않고 판단 불가로)
+    "test_weak": False,           # 시험·예제 파일의 정의로 가는 연결은 약한 연결. 꺼 둠(D-033): 폴더·파일 이름은 사람마다 달라
+                                  # 진짜 배포 코드를 덜 급하게 낼 수 있고, 시험 함수는 사용자가 부르지 않아 즉시로 남아도 판정 영향이 작다.
+                                  # 시험 코드 같은 무관한 시작점을 거르는 것은 LLM 단계 몫(D-032)
+    "skip_uninstalled": False,    # 배포 폴더 바로 아래 tests·docs 같은 폴더를 설치 설정을 읽어 "설치 안 됨"이면 색인에서 뺀다.
+                                  # 꺼 둠(D-033): 설치 설정을 넣는 방법을 다 읽지 못해 잘못 빼면 누락이다 — 느려져도 전부 읽는다
     "const_branch": True,         # 부르는 곳이 글자 그대로 넘긴 값(False·None 등)으로는 불리는 함수의 분기(if rational is None:)에
                                   # 절대 못 들어가면 그 호출은 약한 연결 — 본시험 감사 과대 중 "앞에서 넘긴 값 때문에 못 들어가는 분기"
 }
@@ -137,13 +141,25 @@ def is_skipped(path):
     return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
 
 
-def is_seed_skipped(path):
-    """시작점을 고를 때 뺄 고친 파일인가 — **파일 이름이 시험 파일일 때만**(test_*.py·*_test.py·conftest.py).
-    폴더 이름(tests·examples·samples …)으로는 빼지 않는다. 그 폴더가 설치되지 않는다고 확실하면 색인(_not_installed)에서
-    이미 빠져 시작점이 생기지 않고, 설치되거나 모르면 사용자가 쓸 수 있는 코드라 시작점으로 남겨야 한다
-    (본시험 뒤 결정: 폴더 이름만 보고 빼면 배포되는 samples 같은 폴더의 수정이 조용히 빠진다)."""
-    name = path.rsplit("/", 1)[-1]
-    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+# 확실히 실행되지 않는 파일 — 문서·그림·데이터·설정. 수정 커밋이 이것만 바꿔도 판단을 바꾸지 않고 기록만 한다
+# (LLM 단계 입력·설명·평가용. 데이터 파일이 취약점 본체인지는 LLM이 수정 내용을 읽고 판단한다, D-033).
+# 반대로 목록을 두지 않는다: 이 목록에 없는 .py 밖 파일은 모두 "파이썬 밖 소스"로 보고 정보 부족(여유 있음 금지)의 근거로 쓴다.
+# 처음 보는 언어·확장자가 나와도 덜 급한 쪽(판단 불가)으로 틀리게 하려는 것이다
+INERT_SUFFIXES = (".md", ".mdx", ".rst", ".txt", ".adoc",                         # 문서
+                  ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",        # 그림
+                  ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".csv", ".xml",   # 데이터·설정
+                  ".pyi", ".typed")                                                # 타입 정보(실행되지 않음)
+INERT_NAMES = {"changelog", "changes", "history", "news", "license", "licence", "copying", "authors", "contributors",
+               "notice", "readme", "manifest.in", ".gitignore", ".gitattributes", ".editorconfig"}
+
+
+def is_foreign_source(path):
+    """파이썬 밖 소스로 볼 파일인가 — .py가 아니고, 확실히 실행되지 않는 파일(INERT_*)도 아니면 그렇다."""
+    low = path.lower()
+    name = low.rsplit("/", 1)[-1]
+    if low.endswith(".py") or low.endswith(INERT_SUFFIXES):
+        return False
+    return name not in INERT_NAMES and name.split(".")[0] not in INERT_NAMES
 
 
 def diff_patch(old_src, new_src):
@@ -980,7 +996,8 @@ class Index:
         self.dynamic_names = set()              # 이름으로 찾는 동적 호출(globals()[이름], getattr(self, 이름)) — 같은 모듈·클래스 전체
         roots = dist_roots(all_paths or list(files))
         installed = {r: _installed_names(files, r) for r in roots}
-        paths = [p for p in files if p.endswith((".py", ".pyi")) and not _not_installed(p, roots, installed)]
+        paths = [p for p in files if p.endswith((".py", ".pyi"))
+                 and not (FEATURES["skip_uninstalled"] and _not_installed(p, roots, installed))]
         names = module_names(paths, all_paths or list(files), {r: _source_dir(files, r) for r in roots})
         # 모듈 이름을 붙이지 못한 파일(경로에 my-tool·pkg.core처럼 이름이 될 수 없는 폴더가 낌). 색인에서 빠지므로
         # 수정 커밋이 이 파일을 고쳤다면 시작점을 잃는다 → 조용히 버리지 않고 기록한다(외부 정답 검증 3단계, D-027)

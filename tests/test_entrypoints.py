@@ -414,9 +414,10 @@ class Resolve(unittest.TestCase):
     def test_aliases(self):
         self.assertIn("pkg.Wrapper", aliases(self.idx)["pkg.core.Wrapper"])
 
-    def test_tests_folder_not_indexed(self):
+    def test_tests_folder_indexed_by_default(self):
+        # 설치 설정으로 빼는 규칙을 꺼 둬(D-033) 시험 폴더도 읽는다 — 시험 함수도 쓰는 곳으로 잡힌다
         users = {e.user for e in self.idx.uses["pkg.core._fix"]}
-        self.assertFalse(any("test" in u for u in users))
+        self.assertTrue(any("test" in u for u in users))
 
     def test_defs_at(self):
         # 6번째 줄 = _fix 본문, 27번째 줄 = Wrapper.step 본문
@@ -671,9 +672,20 @@ class Inputs(unittest.TestCase):
         "test_issue.py": "def check():\n    return 1\n",
     }
 
-    def _indexed(self, config):
-        idx = Index({**config, **self.DEV_FILES})
+    def _indexed(self, config, skip=True):
+        # 설치 설정으로 빼는 규칙(skip_uninstalled)은 기본으로 꺼 뒀다(D-033). 아래 시험들은 그 스위치를 켰을 때의 동작을 본다
+        saved = entrypoints.FEATURES["skip_uninstalled"]
+        entrypoints.FEATURES["skip_uninstalled"] = skip
+        try:
+            idx = Index({**config, **self.DEV_FILES})
+        finally:
+            entrypoints.FEATURES["skip_uninstalled"] = saved
         return {q.split(".")[0] + "." + q.split(".")[1] if q.startswith("pkg.") else q.split(".")[0] for q in idx.defs}
+
+    def test_default_reads_everything(self):
+        # 기본(스위치 꺼짐): 설치 설정이 빼라고 해도 전부 읽는다 — 설정을 다 읽지 못해 잘못 빼면 누락이라서(D-033)
+        got = self._indexed({"pyproject.toml": '[tool.setuptools]\npackages = ["pkg"]\n'}, skip=False)
+        self.assertTrue({"tests", "docs", "scripts", "conftest", "test_issue"} <= got)
 
     def test_dev_dirs_inside_package_are_read(self):
         # 패키지 안의 tests·examples는 import될 수 있다 → 시험 함수 파일까지 전부 읽는다(D-022)

@@ -30,13 +30,12 @@ import measure_entrypoints as m  # noqa: E402
 from analyze_osv import github_headers  # noqa: E402
 from external_data import EXT, RAW, SPLITS  # noqa: E402
 from onlywhatmatters import entrypoints as ep  # noqa: E402
-from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, diff_patch, is_seed_skipped, is_skipped,  # noqa: E402
+from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, diff_patch, is_foreign_source,  # noqa: E402
                                          patch_seeds, select_files, trace)
 
 m.SRC_DIR = EXT / "work" / "src"                 # 소스 캐시를 OneDrive 밖으로
 WORK = EXT / "work" / "mock"
 COMMIT_RE = re.compile(r"github\.com/([^/]+)/([^/]+)/commit/([0-9a-f]{7,40})")
-DOC = (".md", ".mdx", ".rst", ".txt")
 DEV = {"tests", "test", "testing"}
 
 
@@ -65,15 +64,12 @@ def analyze_commit(owner, repo, sha, pkg, H):
     # 고친 후 쪽은 바뀐 파일만 색인한다(모듈 이름은 전체 경로로 정함) — 시작점 계산에는 그 파일의 정의 범위만 쓴다
     new_idx = Index({p: s for p, s in new_files.items() if p in changed or p.rsplit("/", 1)[-1] in DIST_MARKERS},
                     all_paths=list(new_files))
-    seeds, non_py, unnamed, no_patch = set(), [], [], []
+    seeds, non_py, other, unnamed, no_patch = set(), [], [], [], []
     for f in meta.get("files", []):
         fn = f["filename"]
-        if fn.lower().endswith(DOC):
-            continue
         if not fn.endswith(".py"):
-            non_py.append(fn)
-            continue
-        if is_seed_skipped(fn):
+            # 파이썬 밖 프로그램 소스는 정보 부족 근거(non_py), 문서·데이터·설정은 기록만(other). 이름으로 빼는 파일은 없다(D-033)
+            (non_py if is_foreign_source(fn) else other).append(fn)
             continue
         prev = f.get("previous_filename", fn)
         patch = f.get("patch") or ""
@@ -89,7 +85,7 @@ def analyze_commit(owner, repo, sha, pkg, H):
         seeds |= patch_seeds(old_idx, new_idx, prev, fn, patch, old_side=f["status"] != "added")
     t = trace(old_idx, seeds)
     return {"sha": meta["sha"], "parent": parent, "old_idx": old_idx, "old_files": old_files, "new_files": new_files,
-            "trace": t, "seeds": seeds, "non_py": non_py, "unnamed": unnamed, "no_patch": no_patch, "files": meta.get("files", [])}
+            "trace": t, "seeds": seeds, "non_py": non_py, "other_files": other, "unnamed": unnamed, "no_patch": no_patch, "files": meta.get("files", [])}
 
 
 def test_funcs(src):
@@ -246,6 +242,7 @@ def case_result(rs, extra=None, curated=None):
     out["non_py"] = sorted(set().union(*(r["non_py"] for r in ok)))
     out["unnamed"] = sorted(set().union(*(r["unnamed"] for r in ok)))
     out["no_patch"] = sorted(set().union(*(r.get("no_patch", []) for r in ok)))   # 고친 내용을 못 받은 파일(판단 불가 근거)
+    out["other_files"] = sorted(set().union(*(r.get("other_files", []) for r in ok)))   # 문서·데이터·설정 변경(기록만)
     out["unparsed"] = sorted(set().union(*(r["old_idx"].unparsed for r in ok)))
     out["candidates"] = {"즉시": len(set().union(*(r["trace"].strong for r in ok))),
                          "판단불가까지": len(set().union(*(r["trace"].reached for r in ok)))}
@@ -256,7 +253,12 @@ def case_result(rs, extra=None, curated=None):
         rank = ["시작점", "즉시", "판단불가", "없음"]
         out["curated"] = {n: (min((grade(x, ok) for x in (q if isinstance(q, tuple) else (q,))), key=rank.index) if q
                               else "이름 못 찾음") for n, q in curated}
-    changed_py = {f["filename"] for r in ok for f in r["files"] if f["filename"].endswith(".py") and not is_skipped(f["filename"])}
+    changed_py = {f["filename"] for r in ok for f in r["files"] if f["filename"].endswith(".py")}   # 이름으로 거르지 않음(D-033)
+    # 정보 부족 근거(D-033) — 서비스에서는 이 중 하나라도 있으면 "여유 있음"을 내지 않는다. 채점 상태와 따로 남긴다
+    out["info_lack"] = [why for why, hit in (
+        ("시작점 없음", not out["seeds"]), (".py 밖 소스 변경", out["non_py"]),
+        ("고친 파일 못 읽음", changed_py & set(out["unparsed"])), ("고친 내용 못 받음", out["no_patch"]),
+        ("고친 파일 모듈 이름 못 붙임", out["unnamed"]), ("라이브러리 소스에 못 읽은 파일", out["unparsed"])) if hit]
     if not out["seeds"] and (changed_py & set(out["unparsed"]) or out["no_patch"]):
         out["status"] = "고친 파일 못 읽음"         # 파이썬 2 등 — 엔진은 읽지 못한 파일이 있으면 판단 불가로 올린다(D-021)
     elif not out["seeds"]:

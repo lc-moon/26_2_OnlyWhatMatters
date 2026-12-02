@@ -26,11 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from analyze_osv import CANDIDATES_PATH, GH_COMMIT_RE, ROOT, github_headers  # noqa: E402
 from onlywhatmatters import entrypoints  # noqa: E402
 from onlywhatmatters.entrypoints import (DIST_MARKERS, Index, default_enabled, entry_points, is_coincidental,  # noqa: E402
-                                         diff_patch, is_seed_skipped, patch_seeds, path_of, public_names, select_files, trace)
+                                         diff_patch, is_foreign_source, patch_seeds, path_of, public_names, select_files, trace)
 
 SRC_DIR = ROOT / "data" / "src"
 OUT_DIR = ROOT / "data" / "entrypoints"
-DOC_SUFFIXES = (".md", ".mdx", ".rst", ".txt")
 REVIEW_PER_CASE = 15
 
 
@@ -90,12 +89,9 @@ def measure(row, headers):
         seeds = set()
         for f in meta.get("files", []):
             fn = f["filename"]
-            if fn.lower().endswith(DOC_SUFFIXES):
-                continue
             if not fn.endswith(".py"):
-                res["non_py"].append(fn)
-                continue
-            if is_seed_skipped(fn):
+                if is_foreign_source(fn):            # 파이썬 밖 프로그램 소스만(문서·데이터는 판단을 바꾸지 않음, D-033)
+                    res["non_py"].append(fn)
                 continue
             patch = f.get("patch") or diff_patch(old_src.get(f.get("previous_filename", fn), ""), new_src.get(fn, ""))
             if fn in old_idx.unnamed:            # 모듈 이름을 못 붙여 색인에서 빠진 파일 — 시작점을 잃는다(D-027: 여유 있음 금지)

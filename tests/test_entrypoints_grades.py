@@ -329,7 +329,8 @@ class Defaults(unittest.TestCase):
 
     def test_chosen_rules_are_on_by_default(self):
         on = {k for k in entrypoints.STEP5_RULES if entrypoints.FEATURES[k]}
-        self.assertEqual(on, set(entrypoints.STEP5_RULES) - {"arg_weak", "returned_closure"})
+        # test_weak은 본시험 뒤 꺼 둠(D-033: 폴더·파일 이름으로 등급을 낮추지 않는다)
+        self.assertEqual(on, set(entrypoints.STEP5_RULES) - {"arg_weak", "returned_closure", "test_weak"})
 
     def test_method_seed_keeps_direct_caller_only(self):
         src = FACTORY + "\n\ndef use():\n    c = Client()\n    return c.risky()\n"
