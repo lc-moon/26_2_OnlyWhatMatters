@@ -3,6 +3,7 @@
     py scripts/final_exam.py check                         봉인 파일 해시 확인 + 변환기가 읽은 건수(내용은 출력하지 않음)
     py scripts/final_exam.py run [자료...] [--jobs N]      자료: ghsa_b newcve_b vul4py swebench (기본 전부)
     py scripts/final_exam.py codeql                         CodeQL 호출 그래프 시험(주석 정답)으로 놓친 연결·지어낸 강한 연결
+    py scripts/final_exam.py jarvis                         Jarvis 큰 예제(프로젝트 6 × 정답 갈래 3, 정답마다 소스 폴더를 자동으로 짝지음)
     py scripts/final_exam.py report                         지표 요약
     py scripts/final_exam.py suspects                       독립 판정에 넘길 누락 의심 목록
     py scripts/final_exam.py sample                         즉시 조치 감사 표본 40개(씨앗 20261130)
@@ -321,6 +322,66 @@ def codeql():
     print(dict(tot), f"→ 놓친 비율 {tot['놓침'] / max(tot['기대 연결'], 1):.1%}")
 
 
+# ── Jarvis 큰 예제 ───────────────────────────────────
+
+def jarvis_pairs(root):
+    """Jarvis 큰 예제 정답 JSON마다 소스 폴더를 짝짓는다 → [(정답 경로, 소스 뿌리, 찾은 비율)].
+    정답의 부르는 쪽 이름(점으로 이은 모듈 경로)이 가장 많이 파일로 있는 폴더를 고른다. 파일·폴더 이름은 프로그램 안에서만 쓴다.
+    pj 아래 6개는 프로젝트가 가져다 쓰는 라이브러리 안의 호출까지 정답에 있어 찾은 비율이 낮다(그 연결은 채점에서 사례 밖으로 빠짐)."""
+    from collections import defaultdict
+    gts = sorted(p for p in root.rglob("*.json")
+                 if "ground_truth" in p.as_posix() and "macro" in p.as_posix().lower() and "/zip/" not in p.relative_to(root).as_posix())
+    suffix = defaultdict(set)
+    for p in root.rglob("*.py"):
+        parts = p.relative_to(root).as_posix().split("/")
+        for i in range(len(parts)):
+            suffix["/".join(parts[i:])].add("/".join(parts[:i]))
+    out = []
+    for g in gts:
+        cg = json.loads(g.read_text(encoding="utf-8", errors="replace"))
+        keys = [k for k in cg if not k.startswith("<")]
+        hits = Counter()
+        for k in keys:
+            parts = k.split(".")
+            for cut in range(len(parts), 0, -1):
+                mod = "/".join(parts[:cut])
+                roots = suffix.get(mod + ".py", set()) | suffix.get(mod + "/__init__.py", set())
+                if roots:
+                    hits.update(roots)
+                    break
+        if hits:
+            best, n = hits.most_common(1)[0]
+            out.append((g, root / best if best else root, n / max(len(keys), 1)))
+    return out
+
+
+def jarvis():
+    """갈래별로 따로 낸다 — 정답은 프로젝트 6개 × 갈래 3종(파일 이름 끝 DA·EA: 프로젝트 자체 코드, DW: 라이브러리 안 호출까지).
+    갈래를 섞어 더하면 같은 연결을 여러 번 센다. DW의 라이브러리 쪽 연결은 소스가 없어 사례 밖으로 빠진다."""
+    import os
+    from collections import defaultdict
+    from bench_callgraph import score
+    by_src = defaultdict(list)
+    for g, src, cov in jarvis_pairs(SEALED / "jarvis_all"):
+        by_src[src].append(g)
+    tot = defaultdict(Counter)
+    for src, gs in by_src.items():
+        files = {p.relative_to(src).as_posix(): p.read_text(encoding="utf-8", errors="replace") for p in src.rglob("*.py")}
+        pre = os.path.commonprefix([g.stem for g in gs])
+        for g in gs:
+            t = tot[g.stem[len(pre):] or "?"]
+            r = score(files, json.loads(g.read_text(encoding="utf-8", errors="replace")))
+            t["프로젝트"] += 1
+            if r.get("unparsed"):
+                t["못 읽음"] += 1
+                continue
+            t["기대 연결"] += r["total"]
+            t["놓침"] += len(r["missed"])
+            t["지어낸 강한"] += len(r["invented"])
+    for v, t in sorted(tot.items()):
+        print(f"{v}: {dict(t)} → 놓친 비율 {t['놓침'] / max(t['기대 연결'], 1):.1%}")
+
+
 # ── 점검·보고·표본 ───────────────────────────────────
 
 def check():
@@ -341,6 +402,9 @@ def check():
     n = sum(len(codeql_graph({p.relative_to(d).as_posix(): p.read_text(encoding="utf-8", errors="replace")
                               for p in d.rglob("*.py")})) for d in dirs)
     print(f"codeql     시험 폴더 {len(dirs)}  정답 주석에서 읽은 '부르는 정의' {n}")
+    pairs = jarvis_pairs(SEALED / "jarvis_all")
+    print(f"jarvis     큰 예제 정답 {len(pairs)}  소스 짝 비율 80% 이상 {sum(1 for _, _, c in pairs if c >= 0.8)}"
+          f"  50% 미만(라이브러리 호출 포함) {sum(1 for _, _, c in pairs if c < 0.5)}")
 
 
 def report():
@@ -435,8 +499,9 @@ def main():
         jobs = int(a[a.index("--jobs") + 1]) if "--jobs" in a else 1
         names = [x for x in a[1:] if x in DATASETS]
         run(names or list(DATASETS), jobs)
-    elif a and a[0] in ("check", "codeql", "report", "sample", "suspects", "audit"):
-        {"check": check, "codeql": codeql, "report": report, "sample": sample, "suspects": suspects, "audit": audit}[a[0]]()
+    elif a and a[0] in ("check", "codeql", "jarvis", "report", "sample", "suspects", "audit"):
+        {"check": check, "codeql": codeql, "jarvis": jarvis, "report": report, "sample": sample, "suspects": suspects,
+         "audit": audit}[a[0]]()
     else:
         print(__doc__)
 
