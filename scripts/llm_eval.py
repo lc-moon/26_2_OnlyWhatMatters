@@ -4,6 +4,9 @@
     py scripts/llm_eval.py report <회차> [--mat=backup_v2]                         직접 비교 채점(짝 사례 69건)
     py scripts/llm_eval.py spent                                                 지금까지 쓴 돈
     py scripts/llm_eval.py overlap                                               다듬기용과 최종용의 겹침 → 다듬기에서 뺄 목록
+    py scripts/llm_eval.py batch <회차> 자료...                                    Batch로 제출(정답 없어도 부름 — 최종 채점용)
+    py scripts/llm_eval.py collect <회차>                                         끝난 Batch 결과를 회차 답 파일로 저장
+    py scripts/llm_eval.py report final --final                                 최종 채점 시험 A(ghsa_b 짝 사례 직접 비교)
 
 - 대상: LLM에 물을 시작점(형식만 바뀐 것은 뺌)이 2개 이상인 커밋만 부른다(하나면 나눌 것이 없다).
   pairs = 짝 사례: 큐레이터 기록·PatchEval 정답 함수가 시작점에 있고 그 커밋의 시작점이 2개 이상인 사례(69건)
@@ -37,6 +40,7 @@ BUDGET = 100.0                    # 다듬기 실시간 호출 합계 상한(달
 EST_PER_CALL = 1.0                # 호출 전 여유분(달러). 실측 뒤 고친다
 CUTOFF = "2026-06"                # 모델 학습 시점 — 그 뒤 공개된 권고문은 답을 외웠을 수 없다
 DEV = ("ours", "ghsa_a", "patcheval")
+FINAL = ("ghsa_b", "newcve_b")    # 최종 채점용(본시험 몫) — 정답이 없는 newcve_b도 공개 이름 확인(시험 B)을 위해 부른다
 lock = threading.Lock()
 
 
@@ -67,11 +71,11 @@ def truth_defs(d):
     return out
 
 
-def pair_cases(base=None):
+def pair_cases(base=None, datasets=("ghsa_a", "patcheval")):
     """짝 사례: 큐레이터 기록·PatchEval 정답 함수가 시작점에 있고, 그 커밋의 시작점이 2개 이상(형식만 포함)."""
     base = base or OUT
     skip = excluded()
-    for ds in ("ghsa_a", "patcheval"):
+    for ds in datasets:
         for p in sorted((base / "materials" / ds).glob("*.json")):
             d = json.loads(p.read_text(encoding="utf-8"))
             if f"{ds}/{d['id']}" in skip or not d.get("truth") or not d.get("advisory"):
@@ -95,7 +99,7 @@ def cases(names, only=None):
                 continue
             if f"{ds}/{d['id']}" in skip:              # 최종용과 같은 취약점·같은 커밋 → 다듬기에서 뺀다
                 continue
-            if not d.get("truth"):                       # 정답이 소스에 안 맞은 사례는 채점할 수 없다
+            if not d.get("truth") and ds not in FINAL:   # 정답이 소스에 안 맞은 사례는 채점할 수 없다(최종용은 시험 B에 쓰므로 부른다)
                 continue
             if not d.get("advisory"):                    # 철회된 권고문(중복 등) — 실제 서비스도 다루지 않는다
                 continue
@@ -150,6 +154,75 @@ def run(rnd, names, only, jobs):
         for line in ex.map(lambda a: run_one(rnd, *a), todo):
             print(line, flush=True)
     print(f"끝: 합계 ${spent():.2f}", flush=True)
+
+
+# ── Batch (D-035: 채점은 Batch) ─────────────────────────
+
+def answer_file(rnd, ds, cid, sha):
+    return OUT / "runs" / rnd / ds / f"{re.sub(r'[^\w.-]', '_', cid)}__{sha[:7]}.json"
+
+
+def batch(rnd, names):
+    """답이 없는 커밋(LLM에 물을 시작점 2개 이상)을 모아 Batch 하나로 제출. 제출 목록은 runs/<회차>/batch_<ID>.json."""
+    mats, items = {}, {}
+    for ds, cid in cases(names, None):
+        d, _ = load(ds, cid)
+        for c in d["commits"]:
+            if len(llm_seeds(c)) < 2 or answer_file(rnd, ds, cid, c["sha"]).exists():
+                continue
+            mat = mat_of(d, c)
+            key = llm.material_key(mat)[:60]
+            if key in mats:                      # 같은 재료(같은 커밋을 두 권고가 공유하지 않는 한 없음)는 한 번만
+                items[key].append([ds, cid, c["sha"]])
+                continue
+            mats[key], items[key] = mat, [[ds, cid, c["sha"]]]
+    if not mats:
+        print("제출할 커밋 없음")
+        return
+    est = len(mats) * EST_PER_CALL / 2           # Batch는 절반
+    if spent() + est > BUDGET:
+        print(f"예산 상한: 지금 ${spent():.2f} + 여유분 ${est:.2f} > ${BUDGET}")
+        return
+    (OUT / "runs" / rnd).mkdir(parents=True, exist_ok=True)
+    (OUT / "runs" / rnd / "prompt.txt").write_text(llm.PROMPT_VERSION + "\n" + llm.SYSTEM, encoding="utf-8")
+    bid = llm.batch_submit(mats)
+    (OUT / "runs" / rnd / f"batch_{bid}.json").write_text(json.dumps(
+        {"batch_id": bid, "submitted": time.strftime("%Y-%m-%d %H:%M:%S"), "items": items}, ensure_ascii=False, indent=1),
+        encoding="utf-8")
+    print(f"제출 {bid}: 커밋 {len(mats)}개(사례 {len({(a, b) for v in items.values() for a, b, _ in v})}건)")
+
+
+def collect(rnd):
+    """끝난 Batch 결과 → 커밋별 답 파일 + 장부. 결과 내용은 출력하지 않는다(판정 확정 전 채점 금지)."""
+    for p in sorted((OUT / "runs" / rnd).glob("batch_*.json")):
+        info = json.loads(p.read_text(encoding="utf-8"))
+        if info.get("collected"):
+            continue
+        res = llm.batch_collect(info["batch_id"])
+        if res is None:
+            print(f"{info['batch_id']}: 아직 처리 중")
+            continue
+        st = Counter()
+        for key, targets in info["items"].items():
+            r = res.get(key) or {"status": "오류", "answer": None, "detail": "결과 없음"}
+            st[r["status"]] += 1
+            for i, (ds, cid, sha) in enumerate(targets):
+                d, _ = load(ds, cid)
+                c = next(c for c in d["commits"] if c["sha"] == sha)
+                r2 = dict(r, key=llm.material_key(mat_of(d, c)))      # 실시간 답 파일과 같은 형식(열쇠 = 전체 해시)
+                if r["status"] == "완료":         # 거절·잘림·오류는 파일을 남기지 않아 다시 제출할 수 있게
+                    f = answer_file(rnd, ds, cid, sha)
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text(json.dumps(r2, ensure_ascii=False, indent=1), encoding="utf-8")
+                with LEDGER.open("a", encoding="utf-8") as fl:
+                    fl.write(json.dumps({"round": rnd, "case": f"{ds}/{cid}", "sha": sha[:7], "status": r["status"],
+                                         "cost": r.get("cost", 0) if i == 0 else 0, "usage": r.get("usage"),
+                                         "batch": info["batch_id"], "time": time.strftime("%Y-%m-%d %H:%M:%S")},
+                                        ensure_ascii=False) + "\n")
+        info["collected"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        info["status"] = dict(st)
+        p.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"{info['batch_id']}: 받음 {dict(st)}, 합계 ${spent():.2f}")
 
 
 def find_in_table(names):
@@ -215,6 +288,7 @@ def score_case(rnd, ds, cid, base, judge):
         if res is not None:
             stats["시작점"] += len(seeds)
             stats["판단 불가 출발"] += len(plan.other)
+            stats["형식만"] += sum(1 for s in c["seeds"] if s.get("format_only"))   # 언제나 판단 불가 출발(LLM에 안 물음)
             stats["코드 결과로 돌아감"] += plan.fallback
             stats["목록 밖 이름"] += len(plan.extra) + len(plan.extra_recorded)
             stats["목록 밖 이름 소스에 없음"] += sum(why == "소스에 없음" for _, why in plan.extra_recorded)
@@ -240,11 +314,11 @@ def score_case(rnd, ds, cid, base, judge):
     return items, stats
 
 
-def report(rnd, base=None):
+def report(rnd, base=None, datasets=("ghsa_a", "patcheval")):
     base = base or OUT
     judge, grp = judgements(), groups()
     rows = []
-    for ds, cid in pair_cases(base):
+    for ds, cid in pair_cases(base, datasets):
         items, stats = score_case(rnd, ds, cid, base, judge)
         g = grp.get((ds, cid)) or ("모두 정답" if is_all_truth(ds, cid, base) else "그 밖")
         rows.append({"case": f"{ds}/{cid}", "group": g, "items": items, "stats": dict(stats)})
@@ -283,6 +357,9 @@ def report(rnd, base=None):
     if st["시작점"]:
         print(f"걸러낸 비율(판단 불가 출발 / 호출한 커밋의 시작점): {st['판단 불가 출발']}/{st['시작점']} = "
               f"{st['판단 불가 출발'] / st['시작점']:.0%}")
+        a, b = st["판단 불가 출발"] - st["형식만"], st["시작점"] - st["형식만"]
+        if b:
+            print(f"  형식만 뺀 걸러낸 비율(최종 합격선 30% 이상): {a}/{b} = {a / b:.0%}")
     if st["호출"]:
         print(f"코드 결과로 돌아간 비율: {st['코드 결과로 돌아감']}/{st['호출']} = {st['코드 결과로 돌아감'] / st['호출']:.0%}"
               f"  {({k[3:]: v for k, v in st.items() if k.startswith('표시 ')})}")
@@ -343,7 +420,11 @@ def main():
         run(args[1], args[2:] or list(DEV), only, jobs)
     elif args[:1] == ["report"] and len(args) == 2:
         mat = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--mat=")), None)
-        report(args[1], OUT / mat if mat else None)
+        report(args[1], OUT / mat if mat else None, ("ghsa_b",) if "--final" in sys.argv else ("ghsa_a", "patcheval"))
+    elif args[:1] == ["batch"] and len(args) >= 3:
+        batch(args[1], args[2:])
+    elif args[:1] == ["collect"] and len(args) == 2:
+        collect(args[1])
     elif args[:1] == ["overlap"]:
         overlap()
     elif args[:1] == ["spent"]:

@@ -39,6 +39,14 @@ ROOT = Path(__file__).resolve().parent.parent
 JUDGE = ROOT / "eval" / "entry_truth_judgement.csv"
 OUTD = E.OUT / "entry_check"
 RND = "r3"                                   # LLM 단계 마지막 회차(프롬프트 v3)의 답을 쓰고, 없는 커밋만 같은 회차로 부른다
+DATASETS = ("ours", "ghsa_a", "patcheval", "newcve_a")
+FINAL = False                                # --final: 최종 채점 시험 B(본시험 몫, 답은 Batch 회차 final)
+
+
+def use_final():
+    """최종 채점 시험 B: newcve_b 회귀 테스트 증거(본시험이 모은 것) + ghsa_b 짝 아닌 큐레이터 정답."""
+    global OUTD, RND, DATASETS, FINAL
+    OUTD, RND, DATASETS, FINAL = E.OUT / "entry_check_final", "final", ("newcve_b", "ghsa_b"), True
 ORDER = ["시작점", "즉시", "판단불가", "없음"]
 
 
@@ -78,12 +86,12 @@ def llm_called(d):
 def targets():
     """→ {(자료, 사례): [{"name", "defs", "group", "before", "judge"}]} — LLM 전 등급이 시작점·즉시인 이름만."""
     judge, skip = judgements(), E.excluded()
-    pairs = set(E.pair_cases())
+    pairs = set(E.pair_cases(datasets=("ghsa_b",) if FINAL else ("ghsa_a", "patcheval")))
     out = defaultdict(list)
-    for ds in ("ours", "ghsa_a", "patcheval", "newcve_a"):
+    for ds in DATASETS:
         mock = {}
         if ds != "ours":
-            p = E.EXT / "work" / "mock" / f"round3_{ds}.json"
+            p = (E.EXT / "work" / "final_v3" / f"{ds}.json") if FINAL else (E.EXT / "work" / "mock" / f"round3_{ds}.json")
             mock = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
         for p in sorted((E.OUT / "materials" / ds).glob("*.json")):
             d = json.loads(p.read_text(encoding="utf-8"))
@@ -96,7 +104,7 @@ def targets():
                 names += [(n, defs_of(q), "우리 정답") for n, q in d.get("truth") or []]
             else:
                 names += [(q, [q], "회귀 테스트 증거") for q in sorted((mock.get(cid) or {}).get("evidence") or {})]
-                if ds == "ghsa_a" and (ds, cid) not in pairs:
+                if ds in ("ghsa_a", "ghsa_b") and (ds, cid) not in pairs:
                     names += [(n, defs_of(q), "짝 아닌 큐레이터 정답") for n, q in d.get("truth") or []]
             seen = set()
             for n, qs, g in names:
@@ -224,7 +232,9 @@ def drop_cause(qs, ctx):
 
 
 def trace_job(args):
-    ds, cid, names = args
+    ds, cid, names, final = args
+    if final:                                    # 작업 프로세스는 모듈을 새로 읽으므로 --final 설정을 여기서 다시 건다
+        use_final()
     safe = re.sub(r"[^\w.-]", "_", cid)
     p = OUTD / ds / f"{safe}.json"
     try:
@@ -276,7 +286,7 @@ def cmd_trace(jobs, only, redo=False):
     todo.sort(key=lambda t: -prev_seconds(t))
     print(f"추적 {len(todo)}건(이미 한 사례는 건너뜀)", flush=True)
     with ProcessPoolExecutor(max_workers=jobs) as ex:
-        futs = [ex.submit(trace_job, t) for t in todo]
+        futs = [ex.submit(trace_job, (*t, FINAL)) for t in todo]
         for f in as_completed(futs):
             print(f.result(), flush=True)
     print("끝", flush=True)
@@ -324,6 +334,11 @@ def main():
     jobs = int(opt.get("jobs", 3))
     only = set(opt["only"].split(",")) if opt.get("only") else None
     cmd = args[0] if args else "list"
+    if "--final" in sys.argv:
+        use_final()
+        if cmd == "call":                        # 최종 채점 답은 Batch로만 받는다(llm_eval.py batch final ghsa_b newcve_b)
+            print("최종 채점은 llm_eval.py batch/collect로 부른다")
+            return
     if cmd == "list":
         cmd_list()
     elif cmd == "call":

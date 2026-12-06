@@ -1,6 +1,7 @@
 """LLM 단계 재료 모으기 — 채점 자료마다 LLM에 보낼 재료와 채점용 추적 결과를 **한 번만** 만들어 저장한다(D-034·D-036).
 
     py scripts/llm_materials.py build [자료...] [--jobs=N] [--only=사례ID,...]   자료: ours ghsa_a patcheval newcve_a (기본 전부)
+                                                                              최종 채점용: ghsa_b newcve_b (이름으로만)
     py scripts/llm_materials.py sizes                       diff·본문 크기 분포(한도를 정하는 근거)
 
 LLM은 부르지 않는다(비용 0). 무거운 일(라이브러리 소스 받기·색인·추적)은 여기서 끝내고, 다듬기 채점은 저장한 것만 읽는다.
@@ -36,6 +37,7 @@ from onlywhatmatters.llm_tags import advisory_names, lookup  # noqa: E402
 
 OUT = EXT / "work" / "llm"
 DATASETS = ("ours", "ghsa_a", "patcheval", "newcve_a")
+FINAL = ("ghsa_b", "newcve_b")      # 최종 채점용(본시험 몫, D-036) — 기본 목록에는 넣지 않고 이름으로 부른다
 COMMIT_KEY = re.compile(r"github\.com/([^/]+)/([^/]+)/commit/([0-9a-f]{7,40})")
 
 
@@ -101,6 +103,10 @@ def cases(name, osv_by_id):
                 urls = [c.split(" ", 1)[-1] for c in row["fix_commit_url"].split("; ") if c]
                 ans = [a.strip() for a in row["my_answer_function"].split(";") if a.strip()]
                 yield f"{n:02d}", row["osv_id"], urls, row["package_name"], ans, "공개 이름"
+    elif name in FINAL:
+        import final_exam as fx
+        for cid, urls, pkg, cur, _, _ in fx.cases(name, osv_by_id):
+            yield cid, cid, urls or [], pkg, cur, ("취약 함수" if cur else "회귀 시험")
     else:
         for cid, urls, pkg, cur, _ in mx.cases(name, osv_by_id):
             yield cid, cid, urls, pkg, cur, ("취약 함수" if cur else "회귀 시험")
@@ -252,7 +258,13 @@ def build(names, jobs, only=None):
         try:
             return json.loads(p.read_text(encoding="utf-8")).get("seconds") or 0
         except (OSError, ValueError):
-            return 0
+            return final_seconds.get((a[0], a[1]), 0)   # 처음 만드는 최종용은 본시험(엔진만) 사례 시간으로
+    final_seconds = {}
+    for ds in set(names) & set(FINAL):
+        p = EXT / "work" / "final_v3" / f"{ds}.json"
+        if p.exists():
+            final_seconds.update({(ds, k): v.get("seconds") or 0
+                                  for k, v in json.loads(p.read_text(encoding="utf-8")).items()})
     jobs_args.sort(key=lambda a: -prev_seconds(a))
     print(f"사례 {len(jobs_args)}개, 동시 {jobs}", flush=True)
     t0 = time.time()
