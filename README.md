@@ -28,7 +28,8 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── matcher.py           ② 취약 버전 판정 (OSV 스키마의 평가 방식)
 │   ├── entrypoints.py       ③ 준비 — 고친 함수에서 공개 진입점 후보를 ast로 추적 (라이브러리 공개 소스만)
 │   ├── llm.py               LLM 단계 — 공개 자료(권고문·커밋 diff·고치기 전 본문)만 받아 시작점에 꼬리표 요청, 답 저장(D-034)
-│   └── llm_tags.py          LLM 답 확인(목록 밖 이름 대조·엉뚱한 커밋 의심)과 즉시/판단 불가 출발 나누기, 추적 두 번
+│   ├── llm_tags.py          LLM 답 확인(목록 밖 이름 대조·엉뚱한 커밋 의심)과 즉시/판단 불가 출발 나누기, 추적 두 번
+│   └── usercode.py          ④ 사용자 코드 단계 — DB 항목 만들기(취약점 1건 = 파일 1개)와 사용자 코드 ast 대조(실행·LLM 전송 없음)
 ├── tests/                   단위 테스트 (python -m unittest discover tests)
 ├── examples/demo_project/   시연용 가상 프로젝트 (설치하지 않고 읽기만 함)
 ├── examples/range_project/  시연용 — 범위로만 적힌 의존성의 판정
@@ -48,17 +49,21 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── llm_materials.py     LLM 단계 재료 모으기 — 사례별 권고문·diff·시작점(형식만 바뀐 것 표시)과 전체 추적 결과(~/owm-external/work/llm/)
 │   ├── llm_eval.py          LLM 단계 다듬기 채점 — 실제 호출(비용 장부·상한), 정답 함수와 꼬리표 직접 비교(놓침·지나침·걸러낸 비율)
 │   ├── llm_entry_check.py   취약 함수 → 공개 이름 확인 — LLM 전 즉시였던 이름이 LLM 꼬리표 뒤 실제 추적 두 번에서도 즉시로 남는지
+│   ├── make_records.py      미리 만들기(1차판) — 저장된 LLM 답으로 정답 사례의 DB 항목을 data/records/에 만듦(LLM 새로 안 부름)
 │   ├── judge_gemini.py      모의고사 판정을 다른 회사 LLM(Gemini)으로 한 번 더 — 공개 소스만 보냄, 무료 한도로 접음(D-029)
 │   └── survey_dep_files.py  GitHub 파이썬 저장소 200개의 의존성 파일 형식·버전 고정 실측
 ├── eval/                    정답 데이터 — 사람이 채운다. 작성 규칙은 eval/README.md
 │   ├── candidates.csv
 │   ├── llm_truth_judgement.csv  LLM 다듬기 채점용 정답 판정 목록 — 외부 정답 중 사람이 '정답 아님'으로 확정한 함수
-│   └── entry_truth_judgement.csv 공개 이름 확인용 판정 목록 — 확인 대상 이름 중 점검에서 '잡음'으로 확정한 것과 뺀 사례
+│   ├── entry_truth_judgement.csv 공개 이름 확인용 판정 목록 — 확인 대상 이름 중 점검에서 '잡음'으로 확정한 것과 뺀 사례
+│   └── usercode_truth.csv   사용자 코드 단계 채점용 정답 — werkzeug를 쓰는 공개 저장소 10개(커밋 고정)의 즉시 조치 / 여유 있음
 ├── data/                    git 제외 — 스크립트가 다시 만든다
 │   ├── raw/                 내려받은 OSV 원본
 │   ├── review/              정답 작성용 후보별 자료
 │   ├── src/                 수정 커밋 전·후 라이브러리 공개 소스 캐시(.py·.pyi만)
 │   ├── entrypoints/         진입점 추적 측정 결과(result.json)와 정답 보강 검토 목록(review.md)
+│   ├── records/             DB 항목(취약점별 압축 JSON) — 나중에 DB로 옮겨 담는다
+│   ├── cache/               사용자 버전 시작점 확인 결과(있음·없음만, 소스는 보관 안 함)
 │   └── survey/              의존성 파일 형식 실측 결과
 └── docs/
     ├── 프로젝트.md
