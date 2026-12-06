@@ -26,7 +26,9 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── deps.py              ① 의존성 파일 읽기 (requirements.txt · pyproject.toml · uv.lock · poetry.lock · pylock.toml)
 │   ├── osvdb.py             OSV 덤프를 패키지 이름별로 정리, 악성 패키지 분리, aliases 묶기
 │   ├── matcher.py           ② 취약 버전 판정 (OSV 스키마의 평가 방식)
-│   └── entrypoints.py       ③ 준비 — 고친 함수에서 공개 진입점 후보를 ast로 추적 (라이브러리 공개 소스만)
+│   ├── entrypoints.py       ③ 준비 — 고친 함수에서 공개 진입점 후보를 ast로 추적 (라이브러리 공개 소스만)
+│   ├── llm.py               LLM 단계 — 공개 자료(권고문·커밋 diff·고치기 전 본문)만 받아 시작점에 꼬리표 요청, 답 저장(D-034)
+│   └── llm_tags.py          LLM 답 확인(목록 밖 이름 대조·엉뚱한 커밋 의심)과 즉시/판단 불가 출발 나누기, 추적 두 번
 ├── tests/                   단위 테스트 (python -m unittest discover tests)
 ├── examples/demo_project/   시연용 가상 프로젝트 (설치하지 않고 읽기만 함)
 ├── examples/range_project/  시연용 — 범위로만 적힌 의존성의 판정
@@ -43,10 +45,15 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── morefixes_diff.py    MoreFixes 덤프에서 파이썬 수정 커밋을 뽑아 "고친 줄 → 정의"를 대조(3단계 차등 시험)
 │   ├── mock_exam.py         4단계 모의고사: 새 CVE·PatchEval·큐레이터 기록·PyBugHive로 누락 의심을 모음(엔진은 안 고침)
 │   ├── final_exam.py        7단계 본시험: 봉인 자료(큐레이터 B·새 CVE B·Vul4Py·SWE-bench·CodeQL) 실행·점검·판정 목록·감사 표본
+│   ├── llm_materials.py     LLM 단계 재료 모으기 — 사례별 권고문·diff·시작점(형식만 바뀐 것 표시)과 전체 추적 결과(~/owm-external/work/llm/)
+│   ├── llm_eval.py          LLM 단계 다듬기 채점 — 실제 호출(비용 장부·상한), 정답 함수와 꼬리표 직접 비교(놓침·지나침·걸러낸 비율)
+│   ├── llm_entry_check.py   취약 함수 → 공개 이름 확인 — LLM 전 즉시였던 이름이 LLM 꼬리표 뒤 실제 추적 두 번에서도 즉시로 남는지
 │   ├── judge_gemini.py      모의고사 판정을 다른 회사 LLM(Gemini)으로 한 번 더 — 공개 소스만 보냄, 무료 한도로 접음(D-029)
 │   └── survey_dep_files.py  GitHub 파이썬 저장소 200개의 의존성 파일 형식·버전 고정 실측
 ├── eval/                    정답 데이터 — 사람이 채운다. 작성 규칙은 eval/README.md
-│   └── candidates.csv
+│   ├── candidates.csv
+│   ├── llm_truth_judgement.csv  LLM 다듬기 채점용 정답 판정 목록 — 외부 정답 중 사람이 '정답 아님'으로 확정한 함수
+│   └── entry_truth_judgement.csv 공개 이름 확인용 판정 목록 — 확인 대상 이름 중 점검에서 '잡음'으로 확정한 것과 뺀 사례
 ├── data/                    git 제외 — 스크립트가 다시 만든다
 │   ├── raw/                 내려받은 OSV 원본
 │   ├── review/              정답 작성용 후보별 자료
