@@ -1,0 +1,11 @@
+﻿package,vuln_id,repo,commit,truth,evidence
+werkzeug,GHSA-g6x2-hccm-hh4m,dromara/domain-admin,d776d0cdefc35849c28ededddd51323c2c1c5a6d,즉시 조치,domain_admin/main.py:80 safe_join 호출(compat에서 werkzeug.security.safe_join 가져옴)
+werkzeug,GHSA-g6x2-hccm-hh4m,lektor/lektor,396c7e1fbc7d61b14900fd02d76f8d60f05a43bf,즉시 조치,lektor/admin/modules/serve.py:267 safe_join 호출
+werkzeug,GHSA-g6x2-hccm-hh4m,fqscfqj/Y2A-Auto,802f7cd1ddbaa600711d1723c724766726bcfa98,즉시 조치,app.py:594 safe_join 호출
+werkzeug,GHSA-g6x2-hccm-hh4m,allaboutduncan/clu-comics,f64684d84bb2aa0847af62197eecdb415a27acda,즉시 조치,core/static_assets.py:35 safe_join 호출
+werkzeug,GHSA-g6x2-hccm-hh4m,hjlarry/dify-plugin-draw,d999f850ca6ae81d7d64ce450390301b58178bb7,즉시 조치,endpoints/assets.py:17 send_from_directory 호출
+werkzeug,GHSA-g6x2-hccm-hh4m,nameko/nameko,3355677f2f514d5feb67b399a0b48ebeac0d4648,여유 있음,"werkzeug는 쓰지만 safe_join·send_from_directory·SharedDataMiddleware가 저장소에 없음, flask 안 씀"
+werkzeug,GHSA-g6x2-hccm-hh4m,jeffbass/imagezmq,093b68cf23dd5603d1e01c0ca1f73aedad65bb46,여유 있음,위와 같음. run_simple은 static_files 없이 씀(examples/advanced_http.py:19)
+werkzeug,GHSA-g6x2-hccm-hh4m,community-libs/vaurien,dd53074fc3a01cf554c8f628423b5623f8d6e45d,여유 있음,"werkzeug는 쓰지만 세 이름이 없음, flask 안 씀"
+werkzeug,GHSA-g6x2-hccm-hh4m,Cadene/vqa.pytorch,69d7a43fb02c0332176915a4a23fc47cab08b1d2,여유 있음,"werkzeug는 쓰지만 세 이름이 없음, flask 안 씀"
+werkzeug,GHSA-g6x2-hccm-hh4m,camptocamp/marabunta,0f598c4a860932830712ca8ec2a802b8d8257967,여유 있음,위와 같음. run_simple은 static_files 없이 씀(marabunta/web.py:32)

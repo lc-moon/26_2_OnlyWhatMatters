@@ -22,6 +22,15 @@ LLM 취약 함수 추출의 정확도를 재는 기준이다. **사람이 채운
 정답을 쓸 때는 `py scripts/review_candidates.py`가 만든 `data/review/NN_패키지.md`를 본다.
 details 전문과 수정 커밋의 diff(문서 파일 제외)가 한 파일에 모여 있다. `.py`가 아닌 변경에는 `⚠ .py 아님`이 붙는다.
 
+## usercode_truth.csv
+
+사용자 코드 단계(ast 대조) 채점용 **정답**이다. werkzeug 취약점(GHSA-g6x2-hccm-hh4m)을 기준으로, 그 패키지를 쓰는
+공개 저장소 10개(커밋 고정)를 골라 사람이 확정했다(2026-12-07). 저장소 소스는 보관하지 않는다 — 커밋으로 다시 받을 수 있다.
+- 기준이 되는 공개 이름: `candidates.csv`의 werkzeug 정답(`safe_join`, `send_from_directory`, `SharedDataMiddleware`)
+- `즉시 조치`: 저장소 자기 코드가 세 이름 중 하나를 werkzeug에서 가져와 실제로 부른다(import만 한 것은 아님)
+- `여유 있음`: werkzeug는 쓰지만 세 이름이 저장소 어디에도 없고, flask도 쓰지 않는다(다른 패키지를 거친 경로를 빼려고)
+- `evidence`: 근거 위치(파일:줄)
+
 ## llm_truth_judgement.csv
 
 LLM 단계 다듬기 채점(`py scripts/llm_eval.py report`)에서 쓰는 **정답 판정 목록**이다. 사람이 짝 사례 69건의
