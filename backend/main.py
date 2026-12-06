@@ -1,0 +1,261 @@
+"""OnlyWhatMatters 최소 서비스 — FastAPI.
+
+    py -m uvicorn backend.main:app --port 8000      (저장소 맨 위 폴더에서)
+
+화면(React, frontend/dist)과 API(/api/...)를 한 주소에서 낸다.
+지키는 것: 모든 조회는 로그인한 사용자 것만(소유자 검증), 분석·알림 신청 직전에 GitHub에서 쓰기 권한을 다시 확인,
+상태를 바꾸는 요청은 사용자 지정 헤더가 있어야 받음(다른 사이트에서 몰래 보내는 요청 차단),
+접속 로그의 code·state·token 값은 가림.
+"""
+
+import json
+import logging
+import re
+import secrets
+import sys
+import threading
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.middleware.sessions import SessionMiddleware
+
+from . import config, db, engine, github, jobs, mailer
+
+log = logging.getLogger("owm")
+DIST = config.ROOT / "frontend" / "dist"
+
+
+class Redact(logging.Filter):
+    """접속 로그의 주소에서 비밀 값(로그인 code·state, 메일 링크 token)을 가린다."""
+    PAT = re.compile(r"((?:code|state|token)=)[^&\s]+")
+
+    def filter(self, record):
+        if isinstance(record.args, tuple):
+            record.args = tuple(self.PAT.sub(r"\1***", a) if isinstance(a, str) else a for a in record.args)
+        return True
+
+
+@asynccontextmanager
+async def lifespan(app):
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")   # 윈도 콘솔에서 한국어 로그가 깨지지 않게
+    logging.getLogger("uvicorn.access").addFilter(Redact())
+    logging.basicConfig(level=logging.INFO)
+    for p in config.check():
+        log.warning("설정 확인: %s", p)
+    db.init()
+    db.fail_unfinished()
+    stop = threading.Event()
+    threading.Thread(target=jobs.watch_loop, args=(stop,), daemon=True, name="owm-watch").start()
+    yield
+    stop.set()
+
+
+if not config.SECRET_KEY:
+    raise SystemExit("backend/.env에 SECRET_KEY가 없습니다. 만들기: py -c \"import secrets;print(secrets.token_urlsafe(32))\"")
+
+app = FastAPI(title="OnlyWhatMatters", lifespan=lifespan)
+# 배포(https 주소)에서는 로그인 쿠키를 암호화된 연결로만 보낸다 — 로컬(http://localhost)에서는 꺼 둔다
+app.add_middleware(SessionMiddleware, secret_key=config.SECRET_KEY, same_site="lax", max_age=8 * 3600,
+                   session_cookie="owm_session", https_only=config.PUBLIC_URL.startswith("https://"))
+
+
+# ── 공통 ─────────────────────────────────
+
+def current_user(request: Request):
+    uid = request.session.get("uid")
+    u = db.get_user(uid) if uid else None
+    if not u or not u["token_enc"]:
+        raise HTTPException(401, "로그인이 필요합니다")
+    return u
+
+
+def same_site(x_owm: str = Header(default="")):
+    """상태를 바꾸는 요청은 우리 화면이 붙이는 헤더가 있어야 받는다(다른 사이트는 이 헤더를 붙여 보낼 수 없다)."""
+    if x_owm != "1":
+        raise HTTPException(403, "잘못된 요청")
+
+
+def token_of(u):
+    try:
+        return jobs.user_token(u["id"])
+    except jobs.NeedLogin:
+        raise HTTPException(401, "GitHub 로그인이 만료되었습니다. 다시 로그인해 주세요")
+
+
+def checked_repo(u, repo):
+    try:
+        return github.check_repo(token_of(u), repo)
+    except github.GitHubError as ex:
+        raise HTTPException(403, str(ex))
+
+
+def analysis_view(row, with_result=True):
+    out = {k: row[k] for k in ("id", "repo", "sha", "status", "trigger", "error", "created", "finished")}
+    if with_result:
+        out["result"] = json.loads(row["result"]) if row["result"] else None
+    return out
+
+
+# ── 로그인 ─────────────────────────────────
+
+@app.get("/api/config")
+def get_config(request: Request):
+    uid = request.session.get("uid")
+    u = db.get_user(uid) if uid else None
+    logged = bool(u and u["token_enc"])
+    return {
+        "user": {"login": u["login"], "avatar": u["avatar"]} if logged else None,
+        "install_url": f"https://github.com/apps/{config.GITHUB_APP_SLUG}/installations/new" if config.GITHUB_APP_SLUG else "",
+        "mail_mode": "smtp" if config.SMTP_HOST else "file",
+        "watch_seconds": config.WATCH_SECONDS,
+        "ready": not config.check(),
+    }
+
+
+@app.get("/api/auth/login")
+def login(request: Request):
+    if not config.GITHUB_CLIENT_ID:
+        raise HTTPException(500, "GitHub App 설정(GITHUB_CLIENT_ID)이 없습니다")
+    state = secrets.token_urlsafe(24)
+    request.session["oauth_state"] = state
+    return RedirectResponse(github.authorize_url(state))
+
+
+@app.get("/api/auth/callback")
+def callback(request: Request, code: str = "", state: str = ""):
+    expected = request.session.pop("oauth_state", None)
+    if not code or not expected or not secrets.compare_digest(state, expected):
+        return RedirectResponse("/#/login?error=state")
+    try:
+        tok = github.exchange_code(code)
+        me = github.me(tok["access"])
+    except (github.GitHubError, KeyError):
+        return RedirectResponse("/#/login?error=token")
+    db.save_user(me, tok)
+    request.session.clear()
+    request.session["uid"] = me["id"]
+    return RedirectResponse("/#/repos")
+
+
+@app.post("/api/auth/logout", dependencies=[Depends(same_site)])
+def logout(request: Request):
+    request.session.clear()
+    return {"ok": True}
+
+
+# ── 저장소·분석 ─────────────────────────────────
+
+@app.get("/api/repos")
+def repos(u=Depends(current_user)):
+    try:
+        items, installs = github.my_repos(token_of(u))
+    except github.GitHubError as ex:
+        raise HTTPException(502, str(ex))
+    latest = {r["repo"]: analysis_view(r, with_result=False) for r in db.latest_analyses(u["id"])}
+    subs = {s["repo"]: bool(s["confirmed"]) for s in db.user_subscriptions(u["id"])}
+    for r in items:
+        r["latest"] = latest.get(r["full_name"])
+        r["subscribed"] = subs.get(r["full_name"])
+    return {"repos": items, "installations": installs}
+
+
+class RepoIn(BaseModel):
+    repo: str
+
+
+@app.post("/api/analyses", dependencies=[Depends(same_site)])
+def start(body: RepoIn, u=Depends(current_user)):
+    info = checked_repo(u, body.repo)
+    run = db.running(u["id"], info["full_name"])
+    if run:
+        return {"id": run["id"]}
+    return {"id": jobs.start_analysis(u["id"], info["full_name"])}
+
+
+@app.get("/api/analyses/{aid}")
+def analysis(aid: int, u=Depends(current_user)):
+    row = db.get_analysis(u["id"], aid)        # 소유자 것이 아니면 없는 것과 같게
+    if not row:
+        raise HTTPException(404, "분석을 찾을 수 없습니다")
+    return analysis_view(row)
+
+
+# ── 알림 신청 ─────────────────────────────────
+
+class SubIn(BaseModel):
+    repo: str
+    email: str
+
+
+def sub_view(s):
+    return {"repo": s["repo"], "email": s["email"], "confirmed": bool(s["confirmed"]),
+            "last_check": s["last_check"], "last_note": s["last_note"], "now_count": len(json.loads(s["last_now"] or "[]"))}
+
+
+@app.get("/api/subscriptions")
+def subscriptions(u=Depends(current_user)):
+    return {"subscriptions": [sub_view(s) for s in db.user_subscriptions(u["id"])]}
+
+
+@app.post("/api/subscriptions", dependencies=[Depends(same_site)])
+def subscribe(body: SubIn, u=Depends(current_user)):
+    email = body.email.strip()
+    if not mailer.valid_email(email):
+        raise HTTPException(400, "이메일 주소 형식이 아닙니다")
+    info = checked_repo(u, body.repo)
+    confirm, _ = db.upsert_subscription(u["id"], info["full_name"], email)
+    where = mailer.confirm_mail(email, info["full_name"], confirm)
+    return {"ok": True, "mail": "sent" if where == "sent" else "file", "file": "" if where == "sent" else where}
+
+
+@app.post("/api/subscriptions/delete", dependencies=[Depends(same_site)])
+def unsubscribe_mine(body: RepoIn, u=Depends(current_user)):
+    db.delete_subscription(u["id"], body.repo)
+    return {"ok": True}
+
+
+@app.post("/api/subscriptions/check", dependencies=[Depends(same_site)])
+def check_now(body: RepoIn, u=Depends(current_user)):
+    """시연용: 감시 주기를 기다리지 않고 지금 다시 검사한다(바뀐 것이 없어도 검사)."""
+    subs = {s["repo"]: s for s in db.user_subscriptions(u["id"])}
+    s = subs.get(body.repo)
+    if not s or not s["confirmed"]:
+        raise HTTPException(400, "확인된 알림 신청이 없습니다")
+    jobs.pool.submit(jobs.watch_once, True, (u["id"], body.repo))
+    return {"ok": True}
+
+
+@app.get("/api/subscriptions/confirm")
+def confirm(token: str = ""):
+    row = db.confirm_subscription(token) if token else None
+    if not row:
+        return RedirectResponse("/#/subscribe?msg=bad-link")
+    # 기준점: 가장 최근 분석. 이후 검사에서 여기에 없던 즉시 조치만 알린다
+    last = db.latest_done(row["user_id"], row["repo"])
+    if last:
+        db.update_subscription(row["id"], last_sha=last["sha"], last_fp=last["data_fp"],
+                               last_now=json.dumps(engine.now_keys(json.loads(last["result"]))))
+    return RedirectResponse("/#/subscribe?msg=confirmed")
+
+
+@app.get("/api/subscriptions/unsubscribe")
+def unsubscribe(token: str = ""):
+    row = db.unsubscribe(token) if token else None
+    return RedirectResponse("/#/subscribe?msg=" + ("unsubscribed" if row else "bad-link"))
+
+
+# ── 화면 ─────────────────────────────────
+
+if (DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
+
+
+@app.get("/")
+def index():
+    if not (DIST / "index.html").exists():
+        return {"message": "화면이 아직 빌드되지 않았습니다: frontend 폴더에서 npm run build"}
+    return FileResponse(DIST / "index.html")

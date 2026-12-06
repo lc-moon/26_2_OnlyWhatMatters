@@ -1,0 +1,153 @@
+"""백그라운드 작업 — 분석 실행과 감시(다시 검사 → 새로 즉시 조치가 된 것만 메일).
+
+분석 한 번: 저장소 받기(의존성 파일·.py만, 임시 폴더) → 버전 대조 결과 저장 → 사용자 코드 판정 결과 저장 → 임시 폴더 삭제.
+작업 큐(Redis·Celery)는 향후 계획이라 1차는 서버 안의 스레드로 돌린다.
+"""
+
+import json
+import logging
+import shutil
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from . import config, db, engine, github, mailer
+
+log = logging.getLogger("owm.jobs")
+pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="owm-analysis")
+_engine_lock = threading.Lock()   # 엔진은 한 번에 하나씩(캐시 파일을 같이 쓰므로)
+_watch_lock = threading.Lock()
+
+
+class NeedLogin(Exception):
+    pass
+
+
+def user_token(user_id):
+    """저장된 토큰을 꺼낸다. 만료가 가까우면 갱신 토큰으로 새로 받는다."""
+    u = db.get_user(user_id)
+    if not u or not u["token_enc"]:
+        raise NeedLogin()
+    if u["token_expires"] and u["token_expires"] - 120 < time.time():
+        ref = db.dec(u["refresh_enc"])
+        if not ref:
+            db.forget_token(user_id)
+            raise NeedLogin()
+        try:
+            tok = github.refresh(ref)
+        except github.GitHubError:
+            db.forget_token(user_id)
+            raise NeedLogin()
+        db.update_token(user_id, tok)
+        return tok["access"]
+    return db.dec(u["token_enc"])
+
+
+def run_analysis(aid, user_id, repo, sha=None):
+    """분석 하나를 끝까지 돌린다. 결과(dict)를 돌려주고, 실패하면 None."""
+    tmp = tempfile.mkdtemp(prefix="owm-")
+    try:
+        db.update_analysis(aid, status="fetching")
+        token = user_token(user_id)
+        info = github.check_repo(token, repo)      # 돌리는 순간에도 권한을 다시 확인한다
+        sha = sha or github.head_sha(token, repo, info["default_branch"])
+        db.update_analysis(aid, sha=sha)
+        github.fetch_sources(token, repo, sha, tmp)
+        with _engine_lock:
+            fp = engine.data_fingerprint()
+            db.update_analysis(aid, status="versions", data_fp=fp)
+            result, state = engine.version_stage(tmp)
+            db.update_analysis(aid, status="code", result=result)      # 버전 대조 결과를 먼저 보여 준다
+            result = engine.code_stage(tmp, result, state)
+        db.update_analysis(aid, status="done", result=result, finished=int(time.time()))
+        return result
+    except NeedLogin:
+        db.update_analysis(aid, status="error", error="GitHub 로그인이 만료됨 — 다시 로그인해 주세요",
+                           finished=int(time.time()))
+    except github.GitHubError as ex:
+        db.update_analysis(aid, status="error", error=str(ex), finished=int(time.time()))
+    except Exception as ex:   # 메시지·스택에 사용자 소스가 섞일 수 있어 종류만 남긴다
+        log.error("분석 %s 실패: %s", aid, type(ex).__name__)
+        db.update_analysis(aid, status="error", error=f"분석 오류({type(ex).__name__})", finished=int(time.time()))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)    # 받은 소스는 분석 후 바로 지운다
+    return None
+
+
+def start_analysis(user_id, repo):
+    aid = db.new_analysis(user_id, repo)
+    pool.submit(run_analysis, aid, user_id, repo)
+    return aid
+
+
+# ── 감시 ─────────────────────────────────
+
+def _items(result, keys):
+    out = []
+    for p in result["packages"]:
+        for v in p["vulns"]:
+            if f"{p['name']}|{v['id']}" in keys:
+                out.append({"package": p["name"], "version": p["version"], "upgrade": p["upgrade"], **v})
+    return out
+
+
+def check_subscription(sub, fp=None, force=False):
+    """구독 하나: 저장소가 바뀌었거나 데이터가 바뀌었으면 저장소 전체를 다시 검사하고,
+    지난번에 없던 즉시 조치만 메일로 보낸다. 돌려주는 값: 무엇을 했는지 한 줄."""
+    fp = fp or engine.data_fingerprint()
+    try:
+        token = user_token(sub["user_id"])
+        info = github.check_repo(token, sub["repo"])
+        sha = github.head_sha(token, sub["repo"], info["default_branch"])
+    except NeedLogin:
+        return _note(sub, "GitHub 로그인 만료 — 건너뜀(다시 로그인하면 이어서 검사)")
+    except github.GitHubError as ex:
+        return _note(sub, f"건너뜀({ex})")
+    if sha != sub["last_sha"]:
+        trigger = "저장소 변경"
+    elif fp != sub["last_fp"]:
+        trigger = "새 취약점"
+    elif force:
+        trigger = "수동 검사"
+    else:
+        return _note(sub, "바뀐 것 없음(새 커밋·새 취약점 없음)")
+    aid = db.new_analysis(sub["user_id"], sub["repo"], trigger)
+    result = run_analysis(aid, sub["user_id"], sub["repo"], sha)
+    if result is None:
+        return _note(sub, f"{trigger}: 다시 검사 실패")
+    now = engine.now_keys(result)
+    new = sorted(set(now) - set(json.loads(sub["last_now"] or "[]")))
+    note = f"{trigger}: 다시 검사, 즉시 조치 {len(now)}건(새로 {len(new)}건)"
+    if new:
+        where = mailer.alert_mail(sub["email"], sub["repo"], _items(result, set(new)),
+                                  f"{config.PUBLIC_URL}/#/result/{aid}", db.unsub_token(sub), trigger)
+        note += ", 메일 보냄" if where == "sent" else ", 메일 파일 저장(backend/outbox)"
+    db.update_subscription(sub["id"], last_sha=sha, last_fp=engine.data_fingerprint(),
+                           last_now=json.dumps(now))
+    return _note(sub, note)
+
+
+def _note(sub, note):
+    db.update_subscription(sub["id"], last_check=int(time.time()), last_note=note)
+    log.info("감시 %s: %s", sub["repo"], note)
+    return note
+
+
+def watch_once(force=False, only=None):
+    with _watch_lock:
+        fp = engine.data_fingerprint()
+        out = []
+        for sub in db.active_subscriptions():
+            if only and (sub["user_id"], sub["repo"]) != only:
+                continue
+            out.append((sub["repo"], check_subscription(sub, fp, force)))
+        return out
+
+
+def watch_loop(stop):
+    while not stop.wait(config.WATCH_SECONDS):
+        try:
+            watch_once()
+        except Exception as ex:
+            log.error("감시 실패: %s", type(ex).__name__)

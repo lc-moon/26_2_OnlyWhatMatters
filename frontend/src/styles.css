@@ -1,0 +1,116 @@
+/* 기본 화면 — 생김새는 Claude Design으로 다듬을 예정. 색은 여기 변수만 바꾸면 된다 */
+:root {
+  --bg: #ffffff;
+  --text: #111827;
+  --muted: #6b7280;
+  --line: #e5e7eb;
+  --accent: #2563eb;
+  --now: #dc2626;
+  --now-bg: #fef2f2;
+  --unsure: #b45309;
+  --unsure-bg: #fffbeb;
+  --safe: #15803d;
+  --safe-bg: #f0fdf4;
+  --pending: #6b7280;
+  --pending-bg: #f3f4f6;
+  --warn-bg: #fee2e2;
+  font-family: "Noto Sans KR", system-ui, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+h1 { font-size: 1.6rem; margin: 0 0 .4rem; }
+h2 { font-size: 1.15rem; margin: 1.4rem 0 .5rem; }
+h3 { font-size: 1rem; margin: 0 0 .5rem; }
+.mono { font-family: ui-monospace, Consolas, monospace; }
+.small { font-size: .85rem; }
+.muted { color: var(--muted); }
+.right { text-align: right; white-space: nowrap; }
+
+.topbar { display: flex; align-items: center; justify-content: space-between; padding: .8rem 1.5rem; border-bottom: 1px solid var(--line); }
+.brand { font-weight: 700; font-size: 1.1rem; color: var(--text); }
+.topbar nav { display: flex; align-items: center; gap: 1.2rem; }
+.topbar nav a { color: var(--muted); }
+.topbar nav a.on { color: var(--accent); font-weight: 700; }
+.who { display: flex; align-items: center; gap: .4rem; }
+.who img { width: 24px; height: 24px; border-radius: 50%; }
+.page { max-width: 1100px; margin: 0 auto; padding: 1.5rem; }
+
+.btn { border: 1px solid var(--line); background: #fff; padding: .45rem .9rem; border-radius: 6px; cursor: pointer; font: inherit; color: var(--text); display: inline-block; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.big { padding: .8rem 1.6rem; font-size: 1.1rem; }
+.btn:disabled { opacity: .5; cursor: default; }
+button.link { background: none; border: none; color: var(--accent); cursor: pointer; font: inherit; padding: 0; }
+
+.alert { background: var(--now-bg); color: var(--now); padding: .6rem .8rem; border-radius: 6px; }
+.note { background: #eff6ff; color: #1e40af; padding: .6rem .8rem; border-radius: 6px; }
+.empty { padding: 2rem; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 8px; }
+.tag { font-size: .75rem; border: 1px solid var(--line); border-radius: 4px; padding: 0 .3rem; color: var(--muted); }
+
+.login { max-width: 680px; margin: 3rem auto; }
+.login h1 { font-size: 2rem; }
+.lead { font-size: 1.1rem; line-height: 1.7; }
+.promises { margin-top: 2rem; line-height: 1.9; color: var(--muted); }
+.g.now { color: var(--now); }
+.g.unsure { color: var(--unsure); }
+.g.safe { color: var(--safe); }
+
+table { width: 100%; border-collapse: collapse; }
+th { white-space: nowrap; text-align: left; font-weight: 600; color: var(--muted); font-size: .85rem; border-bottom: 1px solid var(--line); padding: .5rem; }
+td { border-bottom: 1px solid var(--line); padding: .55rem .5rem; vertical-align: top; }
+
+.badge { display: inline-block; padding: .1rem .5rem; border-radius: 999px; font-size: .8rem; font-weight: 700; white-space: nowrap; }
+.badge.now { background: var(--now); color: #fff; }
+.badge.unsure { background: var(--unsure-bg); color: var(--unsure); border: 1px solid var(--unsure); }
+.badge.safe { background: var(--safe-bg); color: var(--safe); border: 1px solid var(--safe); }
+.badge.pending { background: var(--pending-bg); color: var(--pending); }
+.badge.warn { background: var(--warn-bg); color: var(--now); }
+
+.steps { display: flex; gap: .5rem; list-style: none; padding: 0; margin: 1rem 0; }
+.steps li { flex: 1; padding: .5rem; border-radius: 6px; background: var(--pending-bg); color: var(--muted); text-align: center; font-size: .9rem; }
+.steps li.done { background: #dbeafe; color: #1e40af; }
+.steps li.now { background: var(--accent); color: #fff; font-weight: 700; }
+
+.compare { display: grid; grid-template-columns: 1fr 2fr; gap: 1rem; margin: 1.2rem 0; }
+.compare .col { border: 1px solid var(--line); border-radius: 10px; padding: 1rem; }
+.compare .old { background: #fafafa; }
+.big-num { font-size: 2rem; font-weight: 800; line-height: 1.1; }
+.grades { display: flex; gap: 1.5rem; }
+.grades .now { color: var(--now); }
+.grades .unsure { color: var(--unsure); }
+.grades .safe { color: var(--safe); }
+.grades .pending { color: var(--pending); }
+
+.filters, .tabs { display: flex; gap: .4rem; margin: .8rem 0; }
+.filters button, .tabs button { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: .3rem .8rem; cursor: pointer; font: inherit; }
+.filters button.on, .tabs button.on { background: var(--text); color: #fff; border-color: var(--text); }
+
+.pkg { border: 1px solid var(--line); border-radius: 10px; padding: .8rem 1rem; margin: 1rem 0; }
+.pkg-head { display: flex; align-items: baseline; gap: .8rem; flex-wrap: wrap; }
+.pkg-head h2 { margin: 0; }
+.upgrade { margin-left: auto; font-size: .9rem; }
+tr.vuln { cursor: pointer; }
+tr.vuln.now td { background: var(--now-bg); }
+tr.detail td { background: #fafafa; font-size: .92rem; }
+.hits, .floors { margin: .3rem 0 .8rem; padding-left: 1.2rem; }
+.toggle { color: var(--muted); }
+
+.malicious { border: 2px solid var(--now); background: var(--now-bg); border-radius: 10px; padding: .5rem 1rem; margin: 1rem 0; }
+.malicious h2 { color: var(--now); margin-top: .5rem; }
+.block { margin: 1.2rem 0; }
+
+.guide { margin: 1rem 0; }
+.guide-body { border: 1px solid var(--line); border-radius: 8px; padding: .5rem 1rem; margin-top: .5rem; line-height: 1.7; }
+code, kbd { background: #f3f4f6; padding: .05rem .35rem; border-radius: 4px; font-family: ui-monospace, Consolas, monospace; font-size: .9em; }
+
+.sub-form { display: flex; gap: 1rem; align-items: flex-end; flex-wrap: wrap; margin: 1rem 0 .4rem; }
+.sub-form label { display: flex; flex-direction: column; gap: .3rem; font-size: .9rem; color: var(--muted); }
+.sub-form select, .sub-form input { padding: .45rem; border: 1px solid var(--line); border-radius: 6px; font: inherit; min-width: 260px; }
+
+@media (max-width: 700px) {
+  .compare { grid-template-columns: 1fr; }
+  .topbar { flex-direction: column; gap: .5rem; }
+}
