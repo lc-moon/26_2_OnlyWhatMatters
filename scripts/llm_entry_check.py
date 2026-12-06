@@ -2,7 +2,8 @@
 
     py scripts/llm_entry_check.py list                                  대상 사례·이름, 답이 없어 새로 부를 커밋(LLM·추적 없음)
     py scripts/llm_entry_check.py call [--jobs=N]                       답이 없는 커밋만 LLM 호출(회차 r3 = 프롬프트 v3)
-    py scripts/llm_entry_check.py trace [--jobs=N] [--only=사례ID,...]  실제 추적 → work/llm/entry_check/<자료>/<사례>.json
+    py scripts/llm_entry_check.py trace [--jobs=N] [--only=사례ID,...] [--redo]  실제 추적 → work/llm/entry_check/<자료>/<사례>.json
+                                                                        (--redo: 이미 한 사례도 다시, 지난번 오래 걸린 것부터)
     py scripts/llm_entry_check.py report                                이름별 LLM 전·후 등급 집계
 
 - 대상 이름(세 묶음). LLM 전 등급(재료의 전체 시작점 추적)이 시작점·즉시인 것만 — 판단 불가 이하는 LLM 때문에 나빠질 수 없다
@@ -177,6 +178,7 @@ def trace_case(ds, cid, names):
         res = json.loads(ap.read_text(encoding="utf-8")) if ap.exists() else None
         asked = len(E.llm_seeds(c)) >= 2
         r = reach.get(c["sha"]) or {}
+        idx.seed_watch = {q: frozenset(v) for q, v in (r.get("watch") or {}).items() if v}   # (const_args) 재료가 남긴 것
         mismatch = commit_mismatch(r.get("adv_hits") or {}, seeds, (r.get("all") or {}).get("reached", set()))
         plan = split_seeds(mat, res if asked else None, target_ids, lambda n, idx=idx: lookup(idx, n), mismatch)
         now, unsure, _, _ = two_traces(idx, plan, seeds)
@@ -260,10 +262,18 @@ def cmd_call(jobs):
     print(f"끝: 합계 ${E.spent():.2f}, 남은 답 없는 커밋 {len(missing_calls(tg))}개", flush=True)
 
 
-def cmd_trace(jobs, only):
+def cmd_trace(jobs, only, redo=False):
     tg = targets()
     todo = [(ds, cid, v) for (ds, cid), v in sorted(tg.items()) if not only or cid in only]
-    todo = [t for t in todo if only or not (OUTD / t[0] / f"{re.sub(r'[^\w.-]', '_', t[1])}.json").exists()]
+    path = lambda t: OUTD / t[0] / f"{re.sub(r'[^\w.-]', '_', t[1])}.json"   # noqa: E731
+    todo = [t for t in todo if only or redo or not path(t).exists()]
+
+    def prev_seconds(t):                         # 지난번 오래 걸린 사례부터(끝 무렵 큰 사례 하나만 혼자 도는 것을 막음)
+        try:
+            return json.loads(path(t).read_text(encoding="utf-8")).get("seconds") or 0
+        except (OSError, ValueError):
+            return 0
+    todo.sort(key=lambda t: -prev_seconds(t))
     print(f"추적 {len(todo)}건(이미 한 사례는 건너뜀)", flush=True)
     with ProcessPoolExecutor(max_workers=jobs) as ex:
         futs = [ex.submit(trace_job, t) for t in todo]
@@ -319,7 +329,7 @@ def main():
     elif cmd == "call":
         cmd_call(jobs)
     elif cmd == "trace":
-        cmd_trace(jobs, only)
+        cmd_trace(jobs, only, redo="--redo" in sys.argv)
     elif cmd == "report":
         cmd_report()
     else:

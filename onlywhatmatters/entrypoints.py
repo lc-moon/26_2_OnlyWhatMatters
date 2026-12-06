@@ -124,6 +124,18 @@ FEATURES = {
                                   # self로 부르면 self가 X이므로 확정 → 그 길에 한해 강하게(부모 메서드끼리 self로 이어지는 동안은 조건부로 기다림)
     "depends_direct": True,       # FastAPI `Depends(f)`·`Security(f)` 기본값으로만 f에 닿은 함수를 다른 코드가 그 매개변수를 채워
                                   # 직접 부르면 f는 실행되지 않는다 → 그런 호출만 약한 연결(라우트로 불릴 때는 그대로)
+    # 엔진 빈틈 2차(12/6, 공개 이름 확인에서 판단 불가로 내려간 18개와 과대·오탐)
+    "attr_default": True,         # self.x.m()에서 x의 기본값이 패키지 안 클래스 C를 직접 만드는 식(매개변수 기본값 C()·`x or C()`·
+                                  # 클래스 본문 x = C()·받은 값을 그대로 돌려줄 수 있는 포장 함수)이면 C.m을 확정 호출로 잇는다.
+                                  # 기본값으로 평범하게 쓰면 실행된다. 타입 표시·Protocol로만 아는 객체는 지금처럼 재정의(약한 연결)
+    "hook_slot": False,           # 부모가 비워 두고 하위 클래스에 맡긴 메서드(@abstractmethod·NotImplementedError·Protocol 멤버,
+                                  # 또는 부모가 정의 없이 self.m()으로 부르는 자리)를 구현한 메서드 → 그 클래스는 강한 연결.
+                                  # 꺼 둠(12/6 감사 20개: 실제 0·과대 10·잘못 10): 빈 자리는 부모가 부른다는 근거가 아니다 —
+                                  # 바깥 코드가 특정 쓰임새에서만 부르는 자리(직렬화·실행기)였다. 메서드→클래스 규칙의 예외로 쓰지 않는다
+    "factory_existing": True,     # self 속성(이미 만든 객체)을 돌려주기만 하는 함수·property는 "객체반환함수"를 약한 연결로 —
+                                  # 그 객체의 생성자는 읽을 때가 아니라 만들 때 실행된다. 직접 만드는 곳은 호출 연결로 따로 잇는다
+    "const_args": True,           # 고친 줄이 읽는 매개변수에 경로 위 호출이 모두 글자 상수만 넘기면 그 호출은 약한 연결 —
+                                  # 상수만 들어오면 외부 입력이 닿지 않는다(옵션 이름이 글자로 고정된 오탐). 판단 불가까지만 내린다
 }
 # 5단계 규칙 스위치 전체(시험에서 한꺼번에 끄고 하나씩 켜 보는 데 쓴다)
 STEP5_RULES = ("factory_needs_ctor", "override_weak", "class_reg_needs_ctor", "ref_weak", "arg_weak", "nested_weak",
@@ -365,6 +377,8 @@ def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True, why=
     reasons: dict를 넘기면 시작점마다 잡힌 이유를 **모두** 모은다(set). why는 이긴 이유 하나뿐이라, "직접"이면서
       "이름 다시 묶임"인 시작점을 가려내려면 이것을 봐야 한다(형식만 판정, format_only)"""
     def tag(names, reason):
+        for q in names:                          # (const_args) 직접 고친 정의만 고친 줄을 따진다
+            (direct if reason == "직접" else indirect).add(q)
         if reasons is not None:
             for q in names:
                 reasons.setdefault(q, set()).add(reason)
@@ -372,6 +386,7 @@ def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True, why=
             for q in names:
                 if why.get(q) != "직접":
                     why[q] = reason
+    direct, indirect = set(), set()
     deleted, new_lines, pairs = set(), set(), []
     o = n = None
     for ln in patch.splitlines():
@@ -454,7 +469,52 @@ def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True, why=
             got = _name_readers(old_idx, old_path, rebound)
             seeds |= got
             tag(got, "이름 다시 묶임")
+    # (const_args) 시작점마다 고친 줄이 읽는 매개변수. 직접 고친 함수가 아니거나 따질 수 없으면 None(조건 없음)
+    for q in seeds:
+        w = None
+        if q in direct and q not in indirect:
+            a = _changed_param_reads(old_idx.defs.get(q), deleted if old_side else set())
+            b = _changed_param_reads(new_idx.defs.get(q), new_lines) if new_idx is not None else set()
+            if a is not None and b is not None and (a | b):
+                w = frozenset(a | b)
+        if q in old_idx.seed_watch:              # 같은 시작점을 다른 파일·커밋 조각이 또 잡으면 합친다(하나라도 None이면 None)
+            prev = old_idx.seed_watch[q]
+            w = None if prev is None or w is None else prev | w
+        old_idx.seed_watch[q] = w
     return seeds
+
+
+def _changed_param_reads(d, lines):
+    """(const_args) 정의 d 안의 바뀐 줄이 읽는 매개변수 이름들. 바뀐 줄이 없으면 빈 집합.
+    따질 수 없으면 None: 함수가 아님, 머리(def·데코레이터 줄)가 바뀜, self·cls(객체 상태)나 지역 변수(다른 데서 온 값)를 읽음."""
+    if d is None:
+        return set()
+    if not isinstance(d.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    fn = d.node
+    mine = {ln for ln in lines if fn.lineno <= ln <= (fn.end_lineno or fn.lineno)} | \
+           {ln for ln in lines for x in fn.decorator_list if x.lineno <= ln <= (x.end_lineno or x.lineno)}
+    if not mine:
+        return set()
+    head_end = fn.body[0].lineno - 1 if fn.body else fn.lineno
+    if any(ln <= head_end for ln in mine):
+        return None
+    for inner in ast.walk(fn):                   # 안쪽 함수·클래스·람다 안의 줄은 그 안의 매개변수를 따로 따져야 한다 → 따지지 않음
+        if inner is not fn and isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            if any(inner.lineno <= ln <= (inner.end_lineno or inner.lineno) for ln in mine):
+                return None
+    a = fn.args
+    params = [x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs)] + [x.arg for x in (a.vararg, a.kwarg) if x]
+    first = params[0] if d.kind == "method" and params else None
+    local = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} - set(params)
+    out = set()
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and getattr(n, "lineno", None) in mine:
+            if n.id == first or n.id in local or n.id in (a.vararg.arg if a.vararg else None, a.kwarg.arg if a.kwarg else None):
+                return None
+            if n.id in params:
+                out.add(n.id)
+    return out
 
 
 def format_only(old_idx, new_idx, q):
@@ -1032,6 +1092,8 @@ class Index:
         self.passed = defaultdict(list)         # (불리는 함수, 부르는 정의) → [넘긴 매개변수 이름 집합 | None(*args·**kwargs라 모름)]
         self.depends = defaultdict(dict)        # 함수 → {Depends(f)로 받은 f: {매개변수 이름}} (depends_direct)
         self.self_calls = set()                 # (불리는 정의, 부르는 정의) — self.f()·super().f()로 부름(override_self_ctx는 이것만 씀)
+        self.attr_defaults = defaultdict(dict)  # (attr_default) 클래스 → {self 속성: 기본으로 담기는 객체의 클래스들}
+        self.seed_watch = {}                    # (const_args) 시작점 → 고친 줄이 읽는 매개변수(frozenset). patch_seeds가 채운다
         self.trees = {}
         self.stub_returns = {}                  # .pyi에 적힌 반환 타입(정의 qname → 타입 경로)
         self.unparsed = []                      # 문법 오류로 읽지 못한(또는 분석이 멈춘) 모듈 파일 — 그 안의 경로를 놓쳤을 수 있다
@@ -1494,6 +1556,8 @@ class Index:
                                     cs |= {c} if c else set()
                                 if len(cs) == 1:
                                     self.attr_types[d.parent].setdefault(t.attr, cs.pop())
+        if FEATURES["attr_default"]:
+            self._infer_attr_defaults(funcs)
         # 속성 데이터 흐름: 어느 메서드가 self.x에 쓰고(값 대입·append 등) 어느 메서드가 읽나
         for d in funcs:
             if d.kind != "method":
@@ -1511,6 +1575,94 @@ class Index:
                 elif (isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Attribute)
                       and isinstance(n.value.value, ast.Name) and n.value.value.id == "self"):
                     self.writes[d.parent][n.value.attr].add(d.qname)
+
+    def _infer_attr_defaults(self, funcs):
+        """(attr_default) 클래스마다 self 속성에 기본으로 담기는 객체의 클래스 — 클래스 본문 `x = C()`, 메서드의 `self.x = 식`."""
+        for d in [d for d in self.defs.values() if d.kind == "class"]:
+            probe = Def(d.qname + ".__body__", "method", d.module, d.path, 0, 0, parent=d.qname, node=d.node)
+            for b in d.node.body:
+                if isinstance(b, (ast.Assign, ast.AnnAssign)) and b.value is not None:
+                    for t in (b.targets if isinstance(b, ast.Assign) else [b.target]):
+                        cs = self._default_classes(probe, b.value) if isinstance(t, ast.Name) else set()
+                        if cs:
+                            self.attr_defaults[d.qname].setdefault(t.id, set()).update(cs)
+        for _ in range(2):                       # self.x = serde or self.serde(클래스 본문 기본값)처럼 이어 담기
+            for d in funcs:
+                if d.kind != "method":
+                    continue
+                for n in ast.walk(d.node):
+                    if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
+                        for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                                cs = self._default_classes(d, n.value)
+                                if cs:
+                                    self.attr_defaults[d.parent].setdefault(t.attr, set()).update(cs)
+
+    def attr_default_classes(self, cls, name):
+        """(attr_default) 클래스(와 부모)의 self 속성 name에 기본으로 담기는 객체의 클래스들."""
+        out, seen, q = set(), set(), deque([cls])
+        while q:
+            c = q.popleft()
+            if c in seen:
+                continue
+            seen.add(c)
+            out |= self.attr_defaults.get(c, {}).get(name, set())
+            q.extend(self.bases.get(c, []))
+        return out
+
+    def _default_classes(self, d, e, _depth=0):
+        """식이 기본으로 만드는 패키지 안 객체의 클래스(attr_default). 클래스를 직접 만드는 식만 센다 —
+        a or b·조건식은 양쪽, 매개변수는 기본값 식, 지역 변수는 담긴 식들, self.x는 이미 모은 기본값,
+        받은 값을 그대로 돌려줄 수 있는 포장 함수 f(x)는 x를 따라간다. 타입 표시·Protocol·반환 타입 표시로만 아는 것은 넣지 않는다."""
+        if e is None or _depth > 4:
+            return set()
+        rec = lambda x: self._default_classes(d, x, _depth + 1)   # noqa: E731
+        if isinstance(e, ast.BoolOp):
+            return set().union(*(rec(v) for v in e.values))
+        if isinstance(e, ast.IfExp):
+            return rec(e.body) | rec(e.orelse)
+        is_fn = isinstance(d.node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        if isinstance(e, ast.Name) and is_fn:
+            a = d.node.args
+            pos = a.posonlyargs + a.args
+            pairs = list(zip(pos[len(pos) - len(a.defaults):], a.defaults)) + list(zip(a.kwonlyargs, a.kw_defaults))
+            out = set()
+            for p, dv in pairs:
+                if p.arg == e.id and dv is not None:
+                    out |= rec(dv)
+            for v in self._bindings(d)[1].get(e.id, ()):
+                out |= rec(v)
+            return out
+        if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id == "self" and d.parent:
+            return set(self.attr_default_classes(d.parent, e.attr))
+        if not isinstance(e, ast.Call):
+            return set()
+        dotted = _dotted(e.func)
+        if not dotted or dotted.startswith(("self.", "cls.")):
+            return set()
+        q = self._resolve_in_scope(d.module, dotted)
+        q = self.alias_of.get(q, q) if q else None
+        if not q or q not in self.defs:
+            return set()
+        f = self.defs[q]
+        if f.kind == "class":
+            return {q}
+        if f.kind not in ("function", "method") or not isinstance(f.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return set()
+        # 받은 값을 (어느 가지에서든) 그대로 돌려주는 포장 함수 — 그 인자의 기본값을 따라간다
+        a = f.node.args
+        pos = a.posonlyargs + a.args
+        if f.kind == "method" and isinstance(e.func, ast.Attribute) and pos:
+            pos = pos[1:]
+        params = {p.arg for p in pos + a.kwonlyargs}
+        rets = {r.value.id for r in _walk_own_body(f.node) if isinstance(r, ast.Return)
+                and isinstance(r.value, ast.Name) and r.value.id in params}
+        out = set()
+        for p, v in list(zip(pos, e.args)) + [(next((x for x in pos + a.kwonlyargs if x.arg == k.arg), None), k.value)
+                                              for k in e.keywords]:
+            if p is not None and p.arg in rets and not isinstance(v, ast.Starred):
+                out |= rec(v)
+        return out
 
     def _value_classes(self, d, value, _depth=0):
         """식이 만드는 객체의 클래스: C(...) → C, f(...) → f가 돌려주는 클래스.
@@ -1545,7 +1697,13 @@ class Index:
         if dotted in local_cls:
             return {local_cls[dotted]}              # DAG(...) — DAG는 매개변수 기본값으로 받은 클래스
         if dotted.startswith("self.") and d.parent:
-            q = self.lookup_attr(d.parent, dotted.split(".")[1])
+            # self.a.b.f(...)는 속성을 하나씩 따라간다. 두 번째 이름만 보면 self.parent_group.child_id(...)(문자열)를
+            # self.parent_group(TaskGroup 객체)로 잘못 읽는다(12/6 감사에서 찾은 잘못 연결)
+            q = d.parent
+            for part in dotted.split(".")[1:]:
+                q = self.lookup_attr(q, part) if q and q in self.defs and self.defs[q].kind == "class" else None
+                if not q:
+                    break
         else:
             q = self._resolve_in_scope(d.module, dotted)
         if not q:
@@ -2734,6 +2892,12 @@ class _RefVisitor(ast.NodeVisitor):
         """클래스를 아는 객체의 속성 경로(self.a.b(), p.parse()): 속성 타입을 따라 확정으로 잇고, 끊기면 추정.
         클래스에 __getattribute__가 있으면 속성을 읽을 때마다, 없는 속성이면 __getattr__가 실행된다 → 확정으로 잇는다(D-023)."""
         idx, cur = self.idx, cls
+        if via_self and FEATURES["attr_default"] and len(attrs) == 2 and how == "call" and cls:
+            # self.serde.loads(...) — serde의 기본값이 패키지 안 클래스를 만드는 식이면 그 클래스의 메서드로 확정 호출
+            for dc in sorted(idx.attr_default_classes(cls, attrs[0])):
+                m = idx.lookup_attr(dc, attrs[1])
+                if m and m in idx.defs and idx.defs[m].kind in ("function", "method"):
+                    idx._link(m, self.user, "resolved", "attr_call")
         for i, a in enumerate(attrs):
             last = i == len(attrs) - 1
             if cur and idx.defs.get(cur) and idx.defs[cur].kind == "class":
@@ -2827,12 +2991,13 @@ class Trace:
     dead_ends: list = field(default_factory=list)  # 쓰는 곳이 없는 비공개 정의 — "막힌 곳"
     cond: dict = field(default_factory=dict)       # (override_self_ctx) 강한 추적 중 "self가 하위 클래스 X여야 함" 조건을 달고 지나간
                                                    # 정의 — 그 자체는 즉시가 아니다(strong에 없음). 경로 설명용으로만 남긴다
+    const_weak: set = field(default_factory=set)   # (const_args) 글자 상수만 넘겨 약한 연결로 내린 호출 (불리는 정의, 부르는 정의)
 
 
 def _edge_label(e):
     if e.kind == "resolved":
         return {"call": "호출", "import": "import 실행", "override": "재정의", "override_ref": "재정의(값 참조)", "arg": "인자로 넘김",
-                "type_import": "TYPE_CHECKING import", "route": "라우트 등록",
+                "type_import": "TYPE_CHECKING import", "route": "라우트 등록", "attr_call": "속성 기본값 호출",
                 "reg_data": "메서드에 값 넘김"}.get(e.how, "값으로 참조")
     return ({"guess": "추정", "string": "문자열경로", "string_name": "문자열이름", "annotation": "타입표시",
              "import_ref": "import 참조", "patch": "덮어쓰기",
@@ -2913,7 +3078,10 @@ def _steps(idx, cur, seeds, max_fanout):
                 out += [(s, True, "하위클래스 정의"), (idx.defs[s].module, True, "하위클래스 정의")]
         # 사용자는 클래스로 객체를 만들어 메서드를 부른다. 클래스를 쓰기만 해서는 보통 메서드가 실행되지 않으므로 method_class_weak면
         # 약한 연결(생성자는 객체를 만들 때 실행되므로 그대로 강함). 메서드를 부르는 곳은 메서드로 직접 이어져 있어 잃지 않는다
-        out.append((d.parent, not (FEATURES["method_class_weak"] and not _ctor_like(idx, cur)), "메서드→클래스"))
+        if FEATURES["hook_slot"] and not _ctor_like(idx, cur) and _hook_slot(idx, cur):
+            out.append((d.parent, True, "훅 메서드→클래스"))   # 부모가 부르도록 비워 둔 자리를 구현 — 클래스를 쓰면 실행
+        else:
+            out.append((d.parent, not (FEATURES["method_class_weak"] and not _ctor_like(idx, cur)), "메서드→클래스"))
         if cur.rsplit(".", 1)[-1] in CONSTRUCTORS:
             out += [(e.user, not _nested_weak(e), "생성자→객체생성") for e in idx.uses.get(d.parent, []) if e.kind == "resolved" and e.how == "call"]
             out += [(e.user, False, "객체흐름") for e in idx.uses.get(d.parent, []) if not (e.kind == "resolved" and e.how == "call")]
@@ -2928,7 +3096,9 @@ def _steps(idx, cur, seeds, max_fanout):
     if d.kind == "class":
         out += [(s, True, "하위클래스") for s in idx.subclasses.get(cur, ())]
         # 받은 인자를 그대로 돌려주기만 하는 함수(instrument_agent(agent) → agent)는 객체를 만들지 않는다 → 약한 연결
-        out += [(f, not (FEATURES["factory_needs_ctor"] and _returns_param_only(idx.defs[f])), "객체반환함수")
+        # self 속성(이미 만든 객체)을 돌려주기만 하는 함수(cursor.connection)도 객체를 만들지 않는다 → 약한 연결(factory_existing)
+        out += [(f, not ((FEATURES["factory_needs_ctor"] and _returns_param_only(idx.defs[f]))
+                         or (FEATURES["factory_existing"] and _returns_existing_only(idx.defs[f]))), "객체반환함수")
                 for f in _factories(idx, cur)]
     if FEATURES["test_weak"]:
         out = [(n, s and not (n in idx.defs and _is_example(idx.defs[n].path)), lab) for n, s, lab in out]
@@ -2978,6 +3148,130 @@ def _returns_param_only(d):
             rets.append(n.value)
         todo.extend(ast.iter_child_nodes(n))
     return bool(rets) and all(isinstance(v, ast.Name) and v.id in params for v in rets)
+
+
+def _returns_existing_only(d):
+    """(factory_existing) 모든 return이 매개변수 또는 그 속성(self._conn, self.a.b)인가 — 이미 있는 객체를 돌려주기만 함."""
+    if not isinstance(d.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    a = d.node.args
+    params = {x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs)}
+    rets = [r.value for r in _walk_own_body(d.node) if isinstance(r, ast.Return)]
+
+    def existing(v):
+        while isinstance(v, ast.Attribute):
+            v = v.value
+        return isinstance(v, ast.Name) and v.id in params
+
+    return bool(rets) and all(v is not None and existing(v) for v in rets)
+
+
+def _empty_slot(fn):
+    """하위 클래스에 맡긴 빈 자리인가 — @abstractmethod, 또는 몸통이 (문서 문자열 뒤) raise NotImplementedError뿐."""
+    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    if any((_dotted(x.func if isinstance(x, ast.Call) else x) or "").rsplit(".", 1)[-1] in ("abstractmethod", "abstractproperty")
+           for x in fn.decorator_list):
+        return True
+    body = [s for s in fn.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
+    if len(body) != 1 or not isinstance(body[0], ast.Raise) or body[0].exc is None:
+        return False
+    exc = body[0].exc.func if isinstance(body[0].exc, ast.Call) else body[0].exc
+    return (_dotted(exc) or "").rsplit(".", 1)[-1] == "NotImplementedError"
+
+
+def _self_called(idx, cls):
+    """클래스 몸통의 메서드들이 self.m(...)으로 부르는 이름들(캐시)."""
+    cache = idx.__dict__.setdefault("_self_called_cache", {})
+    if cls not in cache:
+        names = set()
+        node = idx.defs[cls].node if cls in idx.defs else None
+        for fn in getattr(node, "body", []):
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for n in ast.walk(fn):
+                    if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                            and n.func.value.id == "self"):
+                        names.add(n.func.attr)
+        cache[cls] = names
+    return cache[cls]
+
+
+def _hook_slot(idx, q):
+    """(hook_slot) 메서드 q가 부모가 비워 두고 하위 클래스에 맡긴 자리를 구현하는가.
+    부모(패키지 안 조상)에 같은 이름의 빈 자리(@abstractmethod·NotImplementedError·Protocol 멤버)가 있거나,
+    부모가 그 이름을 정의하지 않은 채 self.m()으로 부른다(있으면 부르는 훅). 패키지 밖 부모는 모른다(지금처럼 약한 연결)."""
+    cache = idx.__dict__.setdefault("_hook_cache", {})
+    if q in cache:
+        return cache[q]
+    d, name, res = idx.defs[q], q.rsplit(".", 1)[-1], False
+    if d.kind == "method" and d.parent and not (name.startswith("__") and name.endswith("__")):
+        for a in _ancestors(idx, d.parent):
+            if a not in idx.defs or idx.defs[a].kind != "class":
+                continue
+            am = idx.defs.get(f"{a}.{name}")
+            if am is not None and am.kind == "method":
+                if _empty_slot(am.node) or name in idx.protocol_members(a):
+                    res = True
+                    break
+            elif am is None and idx.lookup_attr(a, name) is None and name in _self_called(idx, a):
+                res = True
+                break
+    cache[q] = res
+    return res
+
+
+def _call_binds(fn, call, bound):
+    """(const_args) 호출 → {불리는 함수의 매개변수: 넘긴 식(안 넘겼으면 기본값 식)}. *args·**kwargs로 넘기면 None(모름)."""
+    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return None
+    a = fn.args
+    pos = a.posonlyargs + a.args
+    if bound and pos and not any((_dotted(x) or "").rsplit(".", 1)[-1] == "staticmethod" for x in fn.decorator_list):
+        pos = pos[1:]
+    out = {}
+    for p, dv in zip(pos[len(pos) - len(a.defaults):] if a.defaults else [], a.defaults):
+        out[p.arg] = dv
+    for p, dv in zip(a.kwonlyargs, a.kw_defaults):
+        if dv is not None:
+            out[p.arg] = dv
+    for p, v in list(zip(pos, call.args)):
+        out[p.arg] = v
+    for k in call.keywords:
+        out[k.arg] = k.value
+    return out
+
+
+def _watch_sites(idx, cur, n, watch):
+    """(const_args) n이 cur를 부르는 곳들에서, cur의 지켜볼 매개변수(고친 줄이 읽음)에 무엇이 들어가나.
+    → "safe"(모두 글자 상수) / set(그 값이 오는 n의 매개변수들 — 위로 이어 따짐) / None(모르거나 상수가 아닌 식)."""
+    cd, nd = idx.defs.get(cur), idx.defs.get(n)
+    if (cd is None or nd is None or not isinstance(cd.node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            or not isinstance(nd.node, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        return None
+    short = cur.rsplit(".", 1)[-1]
+    calls = [c for c in _walk_own_body(nd.node) if isinstance(c, ast.Call)
+             and ((isinstance(c.func, ast.Attribute) and c.func.attr == short) or (isinstance(c.func, ast.Name) and c.func.id == short))]
+    if not calls:
+        return None                              # 이름으로 부르는 곳을 못 찾음(별칭·값으로 넘김) — 따지지 않음
+    na = nd.node.args
+    nparams = [x.arg for x in (*na.posonlyargs, *na.args, *na.kwonlyargs)]
+    first = nparams[0] if nd.kind == "method" and nparams else None   # self·cls — 객체 상태라 상수로 볼 수 없음
+    out = set()
+    for c in calls:
+        binds = _call_binds(cd.node, c, cd.kind == "method" and isinstance(c.func, ast.Attribute))
+        if binds is None:
+            return None
+        for p in watch:
+            e = binds.get(p)
+            if isinstance(e, ast.Constant):
+                continue
+            if isinstance(e, ast.Name) and e.id in nparams and e.id != first:
+                out.add(e.id)
+                continue
+            return None
+    return out or "safe"
 
 
 def _is_example(path):
@@ -3089,6 +3383,9 @@ def trace(idx, seeds, max_fanout=None):
         cond_of = {}                             # 강한 길로 닿은 정의 → 시작점에 닿으려면 참이어야 하는 자기 매개변수 조건들(None = 조건 없음)
         self_of = {}                             # (override_self_ctx) 재정의 연결로 조건부로 닿은 정의 → self가 이 클래스(또는 하위)여야 함
         dep_of = {}                              # (depends_direct) Depends(f) 기본값으로만 닿은 함수 → 그 매개변수 이름들
+        # (const_args) 강한 길로 닿은 정의 → 외부 값이 들어와야 고친 줄에 닿는 자기 매개변수들(없으면 조건 없음)
+        watch_of = {s: set(idx.seed_watch[s]) for s in seeds
+                    if only_strong is True and FEATURES["const_args"] and idx.seed_watch.get(s)}
         for s in seeds:
             if only_strong is True and FEATURES["test_weak"] and _is_example(idx.defs[s].path):
                 # 시험·예제 폴더 이름인데 설치 여부를 몰라 색인에 남은 파일의 시작점 — 지우지 않고 판단 불가에서만 출발
@@ -3156,9 +3453,40 @@ def trace(idx, seeds, max_fanout=None):
                         if merged != cond_of[n]:
                             cond_of[n] = merged          # 다른 길(조건 없음·다른 조건)로도 닿음 → 부르는 곳을 다시 따진다
                             q.append(n)
+            wnext = {}
+            if only_strong is True and FEATURES["const_args"]:
+                # cur의 지켜볼 매개변수에 부르는 쪽이 글자 상수만 넘기면 그 호출은 약한 연결(지우지 않음 — 판단 불가에는 남는다).
+                # 부르는 쪽 매개변수를 그대로 넘기면 그 매개변수를 지켜보며 한 단계 위로 따진다
+                fixed = []
+                for n, s, lab in raw:
+                    w = None
+                    if s and lab == "호출" and watch_of.get(cur):
+                        r = _watch_sites(idx, cur, n, watch_of[cur])
+                        if r == "safe":
+                            s = False
+                            t.const_weak.add((cur, n))
+                        elif r:
+                            w = r
+                    if s:                        # 같은 곳으로 가는 강한 연결이 여럿이면 하나라도 조건 없음이면 조건 없음
+                        if n in wnext:
+                            wnext[n] = None if wnext[n] is None or w is None else wnext[n] | w
+                        else:
+                            wnext[n] = w
+                    fixed.append((n, s, lab))
+                raw = fixed
             mark = {}
             if only_strong is True and (FEATURES["override_self_ctx"] or FEATURES["depends_direct"]):
-                raw, mark = _context_steps(idx, cur, raw, self_of.get(cur), dep_of.get(cur))
+                conds = self_of.get(cur)
+                if not conds:
+                    raw, mark = _context_steps(idx, cur, raw, None, dep_of.get(cur))
+                else:
+                    # "self가 X여야 함" 조건이 여러 길에서 따로 올 수 있다 — 조건마다 따져 하나라도 강하면 강하다.
+                    # 처음 닿은 길의 조건 하나만 보면 처리 순서(실행마다 바뀌는 집합 순서)에 따라 결과가 달라진다(12/6 재현)
+                    per = [_context_steps(idx, cur, raw, c, dep_of.get(cur)) for c in sorted(conds)]
+                    raw = [(n, any(r[i][1] for r, _ in per), lab) for i, (n, _, lab) in enumerate(raw)]
+                    for _, mk in per:
+                        for n, m in mk.items():
+                            _merge_mark(mark, n, m)
             steps = [(n, strong, lab) for n, strong, lab in raw if (strong or not only_strong) and n in idx.defs]
             if only_strong is None:              # clean: 우연일 수 있는 연결 빼기
                 steps = [x for x in steps if not (x[2].startswith(GUESS_LABELS) and not x[2].endswith("(1)"))]
@@ -3184,21 +3512,51 @@ def trace(idx, seeds, max_fanout=None):
                 steps += [(n, "동적호출") for n in dict.fromkeys(dyn)]
             for n, lab in steps:
                 mk = mark.get(n)
+                if only_strong is True and FEATURES["const_args"] and n not in seeds:
+                    wn = wnext.get(n)
+                    if n not in out:
+                        if wn:
+                            watch_of[n] = set(wn)
+                    elif n in watch_of:          # 다른 길로도 닿음 — 조건이 풀리거나 넓어지면 한 번 더 펼친다
+                        merged = None if wn is None else watch_of[n] | wn
+                        if merged != watch_of[n]:
+                            if merged is None:
+                                watch_of.pop(n)
+                            else:
+                                watch_of[n] = merged
+                            q.append(n)
                 if n not in out:
                     out[n] = (depth + 1, cur, lab)
                     if mk:
-                        (self_of if mk[0] == "self" else dep_of)[n] = mk[1]
+                        if mk[0] == "self":
+                            self_of[n] = set(mk[1])
+                        else:
+                            dep_of[n] = mk[1]
                     q.append(n)
                 elif only_strong is True and mk is None and (n in self_of or n in dep_of):
                     self_of.pop(n, None)         # 조건 없는 강한 길로도 닿음 → 조건을 풀고 한 번 더 펼친다
                     dep_of.pop(n, None)
                     out[n] = (depth + 1, cur, lab)
                     q.append(n)
+                elif only_strong is True and mk and mk[0] == "self" and n in self_of and not set(mk[1]) <= self_of[n]:
+                    self_of[n] |= set(mk[1])     # 다른 조건의 길로도 닿음 → 그 조건으로도 따지게 한 번 더 펼친다
+                    q.append(n)
         if only_strong is True:
             for n in self_of:                    # 조건이 끝내 풀리지 않은 정의는 즉시가 아니다
                 if n not in seeds and n in out:
                     t.cond[n] = out.pop(n)
     return t
+
+
+def _merge_mark(mark, n, mk):
+    """다음 정의 n으로 가는 강한 연결의 조건을 합친다. 조건 없음(None)이 하나라도 있으면 조건 없음,
+    self 조건끼리는 클래스 집합을 합친다(어느 쪽으로든 풀리면 즉시) — 처음 온 조건 하나만 남기면 순서에 따라 결과가 달라진다."""
+    if n in mark and mark[n] is None:
+        return
+    if mk is None or n not in mark:
+        mark[n] = mk
+    elif mark[n][0] == "self" and mk[0] == "self":
+        mark[n] = ("self", frozenset(mark[n][1]) | frozenset(mk[1]))
 
 
 def _context_steps(idx, cur, raw, self_cls, dep_params):
@@ -3209,11 +3567,7 @@ def _context_steps(idx, cur, raw, self_cls, dep_params):
     - depends_direct: Depends(f) 기본값으로만 닿은 함수(cur)를, 매개변수를 직접 채워 부르는 호출에서는 f가 실행되지 않는다 → 약하게"""
     d = idx.defs[cur]
     out, mark = [], {}
-
-    def note(n, mk):
-        if n in mark and mark[n] is None:
-            return                               # 조건 없이 강한 연결이 이미 있음
-        mark[n] = mk if mk is None or n not in mark else mark[n]
+    note = lambda n, mk: _merge_mark(mark, n, mk)   # noqa: E731
 
     for n, s, lab in raw:
         nd = idx.defs.get(n)
@@ -3225,13 +3579,13 @@ def _context_steps(idx, cur, raw, self_cls, dep_params):
             if lab == "호출" and s and via_self and cls and (cls == self_cls or cls in _descendants(idx, self_cls)):
                 pass                             # self_cls(또는 하위) 메서드가 부름 → self 확정, 조건 풀림
             elif lab in ("호출", "재정의") and via_self and cls and cls in _ancestors(idx, self_cls) and (s or lab == "재정의"):
-                s, mk = True, ("self", self_cls)  # 아직 조상 메서드 — 조건을 이어 단다
+                s, mk = True, ("self", frozenset({self_cls}))  # 아직 조상 메서드 — 조건을 이어 단다
             else:
                 s = False
         else:
             if (FEATURES["override_self_ctx"] and not s and lab == "재정의" and d.kind == "method" and cls
                     and d.parent and d.parent in _descendants(idx, cls) and (cur, n) in idx.self_calls):
-                s, mk = True, ("self", d.parent)
+                s, mk = True, ("self", frozenset({d.parent}))
             if dep_params is not None and s and lab == "호출":
                 sites = idx.passed.get((cur, n))
                 if sites and all(x is not None and dep_params <= x for x in sites):

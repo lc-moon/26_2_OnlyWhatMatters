@@ -138,6 +138,17 @@ def measure(row, headers):
     return res
 
 
+def _measure_timed(row, headers, features=None):
+    """measure + 걸린 시간(초). 동시 실행 때는 자식 프로세스에 규칙 스위치(--off/--on)를 그대로 넘긴다."""
+    import time
+    if features:
+        entrypoints.FEATURES.update(dict(features))
+    t0 = time.time()
+    r = measure(row, headers)
+    r["seconds"] = round(time.time() - t0, 1)
+    return r
+
+
 def write_review(results):
     lines = ["# 정답 보강 검토 목록", "",
              "코드 추적이 **즉시 조치**(확정 호출로만 이어짐)로 찾았는데 정답(`eval/candidates.csv`)에 없는 공개 이름.",
@@ -165,14 +176,32 @@ def main():
             entrypoints.FEATURES[name] = a.startswith("--on")
         args.remove(a)
     print("규칙:", ", ".join(f"{k}={'켬' if v else '끔'}" for k, v in entrypoints.FEATURES.items()))
+    jobs = next((int(a.split("=", 1)[1]) for a in args if a.startswith("--jobs=")), 1)
+    args = [a for a in args if not a.startswith("--jobs=")]
     picks = [int(a) for a in args] or range(1, len(rows) + 1)
     headers = github_headers()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = OUT_DIR / f"{out_name or 'result'}.json"
     results = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
+    if jobs > 1:
+        # 건마다 따로 돌려 동시에 잰다. 오래 걸린 건부터 넣어야 끝 무렵 큰 건 하나만 혼자 도는 일이 없다 —
+        # 지난 결과의 건별 시간(seconds), 없으면 판단 불가 후보 수로 가늠한다
+        prev = {}
+        for p in sorted(OUT_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime):
+            try:
+                for k, v in json.loads(p.read_text(encoding="utf-8")).items():
+                    if isinstance(v, dict) and "candidates" in v:
+                        prev[k] = v.get("seconds") or v["candidates"].get("판단 불가", 0) / 1000
+            except (ValueError, AttributeError):
+                continue
+        picks = sorted(picks, key=lambda n: -prev.get(str(n), 0))
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(max_workers=jobs) as ex:
+            futs = {n: ex.submit(_measure_timed, rows[n - 1], headers, list(entrypoints.FEATURES.items())) for n in picks}
+            done = {n: f.result() for n, f in futs.items()}
     for n in picks:
         row = rows[n - 1]
-        r = measure(row, headers)
+        r = done[n] if jobs > 1 else _measure_timed(row, headers)
         results[str(n)] = {"package": row["package_name"], **r}
         out_path.write_text(json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8")
         a, u = len(r["answers"]), len(r["unresolved_answers"])

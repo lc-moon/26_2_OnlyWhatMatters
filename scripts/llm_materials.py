@@ -156,7 +156,9 @@ def analyze(owner, repo, sha, pkg, H, adv_texts=()):
     adv_hits = {n: lookup(old_idx, n) for n in advisory_names(adv_texts)}
     reach = {"all": {"strong": set(t.strong), "reached": set(t.reached)}, "adv_hits": adv_hits,
              "names": {q: d.kind for q, d in old_idx.defs.items()},
-             "default_enabled": default_enabled(old_idx, t, seeds)}
+             "default_enabled": default_enabled(old_idx, t, seeds),
+             # (const_args) 시작점마다 고친 줄이 읽는 매개변수 — 새 색인으로 다시 추적할 때 되살린다(재료 해시에는 안 들어감)
+             "watch": {q: sorted(old_idx.seed_watch[q]) for q in seeds if old_idx.seed_watch.get(q)}}
     mat = {"repo": f"{owner}/{repo}", "sha": meta["sha"], "parent": parent,
            "message": meta.get("commit", {}).get("message", ""),
            "diffs": diffs, "non_py": non_py, "other_files": other, "no_patch": no_patch,
@@ -244,6 +246,14 @@ def build(names, jobs, only=None):
                 k = commit_key(*mm.groups())
                 sib[k] = [advisory(members[o]) for o in sorted(by_commit.get(k, set()) - {g})]
             jobs_args.append((ds, cid, adv_id, urls, pkg, truth, kind, adv, sib))
+    # 지난번 오래 걸린 사례부터 넣는다 — 큰 사례가 끝 무렵에 시작하면 다른 일이 다 끝난 뒤에도 혼자 돈다
+    def prev_seconds(a):
+        p = OUT / "materials" / a[0] / f"{re.sub(r'[^\w.-]', '_', a[1])}.json"
+        try:
+            return json.loads(p.read_text(encoding="utf-8")).get("seconds") or 0
+        except (OSError, ValueError):
+            return 0
+    jobs_args.sort(key=lambda a: -prev_seconds(a))
     print(f"사례 {len(jobs_args)}개, 동시 {jobs}", flush=True)
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=jobs) as ex:
