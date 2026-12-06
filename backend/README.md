@@ -53,7 +53,7 @@ py -m uvicorn backend.main:app --port 8000
 
 - 서버: 리소스 그룹 `owm-rg`, VM `owm-vm`(eastasia, Standard_B2ats_v2 메모리 1GB, Ubuntu 24.04, 스왑 2GB).
   학생 구독은 허용 지역이 5곳뿐이고 B1s는 한국 중부·홍콩 모두 용량 부족이라 이 크기를 썼다(둘 다 학생 무료 목록)
-- 구성: Caddy(자동 HTTPS) → uvicorn `127.0.0.1:8000`(systemd `owm`, 재부팅·종료 시 자동 시작). Python 3.14(uv), 코드는 `~/owm`
+- 구성: Caddy(자동 HTTPS, 보안 헤더 — `/etc/caddy/Caddyfile`) → uvicorn `127.0.0.1:8000`(systemd `owm`, 재부팅·종료 시 자동 시작). Python 3.14(uv), 코드는 `~/owm`
 - 올리는 법: 프로젝트 저장소가 공개라 푸시하지 않고 묶어서 복사한다
   ```
   tar -czf code.tgz backend/*.py onlywhatmatters frontend/dist      # 화면은 먼저 npm run build
@@ -70,4 +70,9 @@ py -m uvicorn backend.main:app --port 8000
 - DB(`backend/service.db`)에는 판정·파일 경로·줄 번호·라이브러리 이름·공개 권고문 요약만. GitHub 토큰은 암호화해 저장
 - 분석·알림 신청 직전에 GitHub에서 그 저장소의 쓰기 권한을 다시 확인하고, 모든 조회는 로그인한 사용자 것만 돌려준다
 - 분석 오류는 종류만 남긴다(메시지에 소스 줄이 섞일 수 있음). 접속 로그의 `code`·`state`·`token` 값은 가린다
+- 압축 폭탄: 풀어 쓸 파일 하나 5MB·합계 200MB·개수 20,000을 넘으면 일부만 보지 않고 분석을 멈춘다(파일을 건너뛰면 호출을 놓쳐 '여유 있음'으로 오판할 수 있어서)
+- 횟수 제한: 확인 메일은 사용자마다 10분에 3통·전체 1시간에 100통, '지금 다시 검사'는 같은 저장소가 검사 중이거나 동시 3개를 넘으면 거절(429)
+- 메일은 STARTTLS 인증서·호스트 이름을 확인한다(앱 비밀번호를 중간자에게 넘기지 않게). 로그아웃 때 확인된 알림이 없으면 저장한 GitHub 토큰을 지운다
+- 프로세스가 분석 도중 죽어 남은 받은 소스(`owm-src-*` 임시 폴더)는 서버가 시작할 때 지운다. API 문서(`/docs`·`/openapi.json`)는 내지 않는다
+- 배포본 Caddy: HSTS·CSP·X-Frame-Options DENY·nosniff·Referrer-Policy, Server 헤더 제거, 접속 로그 끔(메일 링크 token 값이 남지 않게)
 - 알림: 이메일 소유 확인 링크를 눌러야 시작, 모든 메일에 해지 링크. 링크 토큰은 해시로 찾는다(확인 토큰은 해시만, 해지 토큰은 메일마다 다시 쓰려고 암호화해 둠)
