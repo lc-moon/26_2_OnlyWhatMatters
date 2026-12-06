@@ -1,0 +1,19 @@
+﻿dataset,case,name,judgement,rule,reason
+ours,18,langgraph.checkpoint.serde.jsonplus.JsonPlusSerializer.dumps,잡음,닿지 않음,JSON으로 쓰기만 하고 공격 코드는 읽을 때(loads·loads_typed) 실행된다. 같은 커밋도 SqliteSaver.put의 일반 json.dumps 쓰기는 그대로 뒀다
+ours,20,mcp_atlassian.utils.validate_url_for_ssrf,잡음,닿지 않음,"주소를 검사만 한다. 이 권고의 수정(DNS 고정)은 실제로 접속하는 클라이언트 세션에 들어갔고, 이 함수의 이 커밋 변경(역슬래시 거부)은 다른 권고 GHSA-hgcf 몫"
+ours,20,mcp_atlassian.utils.urls.validate_url_for_ssrf,잡음,닿지 않음,위 재노출 이름과 같은 함수
+ghsa_a,GHSA-562c-5r94-xh97,flask.json.loads,잡음,닿지 않음,"취약점은 get_json이 요청 charset을 그대로 쓴 것이고 수정도 거기 들어갔다. loads는 get_json을 부르지 않고, loads 변경은 UTF-16·32 자동 감지를 더한 보조 변경"
+ghsa_a,GHSA-gcx2-gvj7-pxv3,mitmproxy.net.http.http1.read.expected_http_body_size,잡음,닿지 않음,기존 검사를 옮긴 보조 변경이고 취약 지점(두 read_headers)을 부르지 않는다. 고침은 호출하는 쪽에 들어갔다
+ghsa_a,GHSA-hm9v-vj3r-r55m,PyPDF2.generic._base.NameObject.read_from_stream,잡음,다른 문제,취약 지점(read_object의 숫자 분기·딕셔너리 읽기 루프)을 실행하지 않는다. 같은 커밋의 별도 변경('#xx' 이름 풀기)에만 해당
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.build.operate.BuildImageCacheParams,잡음,닿지 않음,설정값을 담는 데이터 상자라 만들어도 TLS 요청이 일어나지 않는다. 실제 경로는 이를 받는 build_image 쪽
+newcve_a,GHSA-239g-whfq-7xj9,git.repo.base.Repo._get_alternates,잡음,닿지 않음,저장된 경로로 파일을 읽을 뿐 취약 지점(탐색 루프·is_git_dir)을 실행하지 않는다. 변경도 보조 변경
+newcve_a,GHSA-239g-whfq-7xj9,git.repo.base.Repo._set_alternates,잡음,닿지 않음,취약 동작(탐색)이 여기서 일어나지 않고 변경도 GIT_OBJECT_DIRECTORY 대응 보조 변경
+newcve_a,GHSA-239g-whfq-7xj9,git.repo.fun.find_worktree_git_dir,잡음,닿지 않음,탐색 루프가 부르는 쪽(피호출자)이라 불러도 취약 지점이 실행되지 않는다. 변경은 읽기 크기 제한 같은 견고화
+newcve_a,GHSA-cx28-75q4-x26q,virtualenv.seed.wheels.acquire.download_wheel,잡음,다른 문제,"불러도 취약 지점(get_pip_install_cmd)이 실행되지 않고, 바뀐 내용은 같은 커밋의 다른 취약점(GHSA-494p) 몫"
+newcve_a,GHSA-g5ff-637f-6q2m,litellm.main.completion,잡음,다른 문제,SDK completion은 프록시 요청 본문 차단 목록 검사를 실행하지 않는다. 시험이 닿는 변경은 다른 문제
+newcve_a,GHSA-g5ff-637f-6q2m,litellm.main.embedding,잡음,다른 문제,SDK embedding은 프록시 요청 본문 차단 목록을 거치지 않는다
+newcve_a,GHSA-g5ff-637f-6q2m,litellm.proxy.auth.user_api_key_auth._enforce_key_and_fallback_model_access,잡음,다른 문제,키의 모델 허용 목록만 검사한다. 바뀐 내용도 다른 문제
+newcve_a,GHSA-g5ff-637f-6q2m,litellm.proxy.litellm_pre_call_utils._reject_url_valued_destinations,잡음,다른 문제,자격 증명 차단과 무관한 URL 목적지 검사
+newcve_a,PYSEC-2026-1335,fides.config.security_settings.SecuritySettings,잡음,다른 문제,설정 값을 담는 클래스이고 이 커밋에서 바뀐 내용은 다른 권고 GHSA-fq34 몫
+newcve_a,PYSEC-2026-1335,*,사례 제외,엉뚱한 커밋,"연결된 커밋이 이 권고(인증 무차별 대입)의 수정이 아니다. 고치기 전 소스에 이미 인증 전용 한도(auth_rate_limit)가 걸려 있고, 바뀐 내용(공유 저장소·프록시 뒤 IP 처리)은 같은 커밋을 가리키는 GHSA-fq34와 맞는다"
+patcheval,CVE-2024-39330,django.core.files.uploadedfile.SimpleUploadedFile,잡음,닿지 않음,"validate_file_name을 부르지만 고친 allow_relative_path=True 분기는 타지 않고, 취약 지점 Storage.save는 부르지 않는다"

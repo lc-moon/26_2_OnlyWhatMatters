@@ -1,0 +1,35 @@
+﻿dataset,case,function,judgement,rule,reason
+patcheval,CVE-2018-14574,django.urls.resolvers.URLResolver._reverse_with_prefix,정답 아님,정답이 틀림,'//' 처리를 같은 동작의 도우미 호출로 바꿨을 뿐 동작이 같다
+patcheval,CVE-2019-16789,waitress.utilities.vchar_re,정답 아님,정답이 틀림,같은 문자 범위를 상수 이름으로 바꿨을 뿐 값이 같다
+patcheval,CVE-2019-16789,waitress.utilities.obs_text_re,정답 아님,정답이 틀림,같은 문자 범위를 상수 이름으로 바꿨을 뿐 값이 같다
+patcheval,CVE-2023-34233,snowflake.connector.snow_logging.SnowLogger.warn,정답 아님,정답이 틀림,"인자 2를 stacklevel=2로 바꿨을 뿐, 취약점과 무관"
+ghsa_a,GHSA-hm9v-vj3r-r55m,PyPDF2.generic._base.NameObject.read_from_stream,정답 아님,정답이 틀림,#xx 표기 디코딩 기능 추가로 무한 루프와 무관
+ghsa_a,GHSA-hm9v-vj3r-r55m,PyPDF2._reader.PdfReader.get_object,정답 아님,정답이 틀림,"되감기 seek(0,0) 추가 — 커밋 설명의 별개 항목 'missing seeks (no issue reported yet)'. 무한 루프 원인은 read_object·DictionaryObject.read_from_stream"
+ghsa_a,GHSA-5xvc-vgmp-jgc3,firstuseauthenticator.firstuseauthenticator.FirstUseAuthenticator.authenticate,정답 아님,정답이 틀림,인코딩 표기만 바뀌어 동작이 같다. 실제 수정은 같은 클래스의 시작 시 DB 정리 코드
+patcheval,CVE-2022-4724,rdiffweb.core.model._user.UserObject.add_authorizedkey,정답 아님,정답이 틀림,한 줄을 두 줄로 나누고 주석만 바꿈. 실제 수정은 DB 유일 인덱스
+patcheval,CVE-2023-45809,wagtail.users.views.bulk_actions.user_bulk_action.UserBulkAction.models,정답 아님,정답이 틀림,[get_user_model()]을 같은 값 [User]로 바꿨을 뿐. 실제 수정은 클래스에 넣은 권한 검사
+ghsa_a,GHSA-mj63-64x7-57xf,impacket.smbserver.queryPathInformation,정답 아님,정답이 틀림,파일 전체를 다시 썼지만 이 함수의 구문 트리는 그대로(형식만). 경로 검사는 findFirst2·smbComNtCreateAndX·smb2Create에만 들어감
+ghsa_a,GHSA-3qqg-pgqq-3695,gradio.blocks.Blocks.from_config,정답 아님,설계상 아님,허용 목록에 넣을 값을 모음. 진짜 취약 함수는 build_proxy_request
+ghsa_a,GHSA-3qqg-pgqq-3695,gradio.blocks.Blocks.render,정답 아님,설계상 아님,허용 목록에 넣을 값을 모음. 진짜 취약 함수는 build_proxy_request
+ghsa_a,GHSA-6qv6-q77g-7qm6,nvflare.apis.dxo.DXO.to_bytes,정답 아님,설계상 아님,반대편: 직렬화하는 쪽이라 공격 입력을 받지 않음. 읽는 쪽 from_bytes가 정답
+ghsa_a,GHSA-rcxc-3w2m-mp8h,nvflare.lighter.impl.cert.CertBuilder._build_write_cert_pair,정답 아님,설계상 아님,바이트·문자열 변환만. 진짜 취약 함수는 initialize
+ghsa_a,GHSA-rcxc-3w2m-mp8h,nvflare.lighter.impl.cert.CertBuilder.finalize,정답 아님,설계상 아님,반대편: 파일을 쓰는 쪽. 읽는 쪽 initialize가 정답
+patcheval,CVE-2019-16789,waitress.parser.get_header_lines,정답 아님,설계상 아님,새 검사가 실패하지 않게 빈 줄을 건너뜀. 진짜 취약 함수는 parse_header
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.build.operate._build_docker_image,정답 아님,설계상 아님,새 인자 vault_endpoint_verify를 전달만. 진짜 취약 함수는 get_vault_token
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.deploy._deploy_docker_image_from_fs,정답 아님,설계상 아님,새 인자 vault_endpoint_verify를 전달만. 진짜 취약 함수는 get_vault_token
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.deploy._deploy_docker_image_from_local_repo,정답 아님,설계상 아님,새 인자 vault_endpoint_verify를 전달만. 진짜 취약 함수는 get_vault_token
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.deploy._deploy_image_loaded_to_local_registry,정답 아님,설계상 아님,새 인자 vault_endpoint_verify를 전달만. 진짜 취약 함수는 get_vault_token
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.deploy.authenticate_to_registry,정답 아님,설계상 아님,새 인자 vault_endpoint_verify를 전달만. 진짜 취약 함수는 get_vault_token
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.deploy.check_images_exist,정답 아님,설계상 아님,새 인자 vault_endpoint_verify를 전달만. 진짜 취약 함수는 get_vault_token
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.deploy.create_storage_client,정답 아님,설계상 아님,새 인자 vault_endpoint_verify를 전달만. 진짜 취약 함수는 get_vault_token
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.deploy.deploy_dags_folder,정답 아님,설계상 아님,새 인자 vault_endpoint_verify를 전달만. 진짜 취약 함수는 get_vault_token
+ghsa_a,GHSA-w6q2-48ch-fj26,bigflow.deploy.deploy_docker_image,정답 아님,설계상 아님,새 인자 vault_endpoint_verify를 전달만. 진짜 취약 함수는 get_vault_token
+patcheval,CVE-2021-41125,scrapy.downloadermiddlewares.httpauth.HttpAuthMiddleware.spider_opened,정답 아님,설계상 아님,새 도메인 검사에 쓸 값을 정함. 진짜 취약 함수는 process_request
+patcheval,CVE-2022-21712,twisted.web.client.RedirectAgent.__init__,정답 아님,설계상 아님,민감 헤더 목록을 정함. 진짜 취약 함수는 _handleRedirect
+patcheval,CVE-2024-3571,langchain.storage.file_system.LocalFileStore.__init__,정답 아님,설계상 아님,경로를 절대경로로 바꿈(새 검사의 전제). 진짜 취약 함수는 _get_full_path
+ghsa_a,GHSA-8p5c-f328-9fvv,diffoscope.comparators.utils.libarchive.LibarchiveContainer.get_member_names,정답 아님,설계상 아님,새 자료 구조에 맞춰 반환만 바꿈. 진짜 취약 함수는 ensure_unpacked
+ghsa_a,GHSA-v988-828w-xvf2,lib.rucio.web.ui.flask.common.utils.redirect_to_last_known_url,정답 아님,설계상 아님,쿠키 인자를 전달만. 진짜 취약 함수는 add_cookies
+ghsa_a,GHSA-jf66-3q76-h5p5,keylime.tenant.Tenant.do_cv,정답 아님,설계상 아님,검증한 값을 다른 쪽에 넘겨 줌. 서로 다른 자료가 실제로 쓰이던 곳은 verifier AgentsHandler.post
+patcheval,CVE-2020-10691,ansible.galaxy.collection.CollectionRequirement.install,정답 아님,설계상 아님,이번 커밋은 실패 시 정리 코드만 추가. 고친 검사 자리는 _extract_tar_file
+patcheval,CVE-2023-49736,superset.jinja_context.BaseTemplateProcessor.__init__,정답 아님,설계상 아님,취약한 where_in을 필터로 등록하는 입구. 등록 연결이 추적으로 이어지는지는 최종 실제 추적에서 확인
+ghsa_a,GHSA-562c-5r94-xh97,flask.json.loads,정답 아님,설계상 아님,"취약점은 get_json이 요청 charset을 그대로 쓴 것이고 수정도 거기 들어갔다. loads 변경은 UTF-16·32 자동 감지를 더한 보조 변경(취약 함수→공개 이름 정답 점검, 12/5)"
