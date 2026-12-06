@@ -33,3 +33,23 @@ ghsa_a,GHSA-jf66-3q76-h5p5,keylime.tenant.Tenant.do_cv,정답 아님,설계상 �
 patcheval,CVE-2020-10691,ansible.galaxy.collection.CollectionRequirement.install,정답 아님,설계상 아님,이번 커밋은 실패 시 정리 코드만 추가. 고친 검사 자리는 _extract_tar_file
 patcheval,CVE-2023-49736,superset.jinja_context.BaseTemplateProcessor.__init__,정답 아님,설계상 아님,취약한 where_in을 필터로 등록하는 입구. 등록 연결이 추적으로 이어지는지는 최종 실제 추적에서 확인
 ghsa_a,GHSA-562c-5r94-xh97,flask.json.loads,정답 아님,설계상 아님,"취약점은 get_json이 요청 charset을 그대로 쓴 것이고 수정도 거기 들어갔다. loads 변경은 UTF-16·32 자동 감지를 더한 보조 변경(취약 함수→공개 이름 정답 점검, 12/5)"
+ghsa_b,GHSA-g57j-q48p-9vm2,gerapy.server.core.views.del_project,정답 아님,정답이 틀림,"try/except ConnectionError만 걷어낸 수정으로 명령 주입과 무관하다(gerapy/server/core/views.py:719, 고치기 전 기준)."
+ghsa_b,GHSA-g57j-q48p-9vm2,gerapy.server.core.views.del_version,정답 아님,정답이 틀림,try/except ConnectionError만 걷어낸 수정으로 명령 주입과 무관하다(views.py:706).
+ghsa_b,GHSA-g57j-q48p-9vm2,gerapy.server.core.views.job_cancel,정답 아님,정답이 틀림,try/except ConnectionError만 걷어낸 수정으로 명령 주입과 무관하다(views.py:685).
+ghsa_b,GHSA-g57j-q48p-9vm2,gerapy.server.core.views.job_list,정답 아님,정답이 틀림,try/except ConnectionError만 걷어낸 수정으로 Popen·명령 주입과 무관하다(views.py:626).
+ghsa_b,GHSA-g57j-q48p-9vm2,gerapy.server.core.views.job_log,정답 아님,정답이 틀림,requests 호출을 감싼 try/except만 걷어낸 수정으로 명령 주입과 무관하다(views.py:652).
+ghsa_b,GHSA-g57j-q48p-9vm2,gerapy.server.core.views.render_html,정답 아님,정답이 틀림,requests.get을 감싼 try/except만 걷어낸 수정으로 명령 주입과 무관하다(views.py:907).
+ghsa_b,GHSA-g57j-q48p-9vm2,gerapy.server.core.views.task_remove,정답 아님,정답이 틀림,DB 삭제를 감싼 try/except만 걷어낸 수정으로 명령 주입과 무관하다(views.py:825).
+ghsa_b,GHSA-xvw9-3mhm-xjqq,airflow.www.views.ConnectionModelView._iter_extra_field_names,정답 아님,설계상 아님,"이름을 바꾸고 is_sensitive 값을 하나 더 돌려주게 한 것뿐으로, 새 가림 처리에 쓸 값을 모으기만 하는 함수다. 노출 자체는 prefill_form에서 일어난다(airflow/www/views.py:4660)."
+ghsa_b,GHSA-xvw9-3mhm-xjqq,airflow.www.views.ConnectionModelView.add_columns,정답 아님,정답이 틀림,"튜플을 3개로 풀도록 바꾼 것뿐으로 만드는 열 목록 값은 같다(동작이 같은 리팩터링, views.py:4670)."
+ghsa_b,GHSA-xvw9-3mhm-xjqq,airflow.www.views.ConnectionModelView.edit_columns,정답 아님,정답이 틀림,"튜플을 3개로 풀도록 바꾼 것뿐으로 만드는 열 목록 값은 같다(동작이 같은 리팩터링, views.py:4684)."
+ghsa_b,GHSA-9p9m-jm8w-94p2,eventlet.websocket.WebSocket,정답 아님,정답이 틀림,"이 커밋은 WebSocket(구 hixie-76 프로토콜 기본 클래스, eventlet/websocket.py:344)을 고치지 않았다. 고친 곳은 하위 클래스 RFC6455WebSocket(:505)의 _recv_frame·Message.getvalue다."
+ghsa_b,GHSA-x422-6qhv-p29g,mlflow.server.handlers._validate_non_local_source_contains_relative_paths,정답 아님,정답이 틀림,이 커밋에서 새로 만든 검사 함수라 고치기 전 버전(mlflow/server/handlers.py)에 없다(grep 결과 없음). 빠진 검사가 들어간 자리는 이 함수를 부르게 된 _validate_source(:1326)다.
+ghsa_b,GHSA-6rmf-cv6p-4h27,termsandconditions.views.GetTermsViewMixin.get_return_to,정답 아님,정답이 틀림,이 커밋이 새로 만든 검사 함수로 고치기 전 소스에는 없다(cyface__django-termsandconditions__c131a1b1daab/termsandconditions/views.py 전체에 get_return_to 없음). 고쳐진 취약 함수가 아니라 새로 넣은 검사 자체다.
+ghsa_b,GHSA-6rmf-cv6p-4h27,termsandconditions.views.GetTermsViewMixin.is_safe_url,정답 아님,정답이 틀림,get_return_to와 함께 새로 추가된 검사 도우미로 고치기 전 views.py에 없다. 취약 동작은 views.py:72·80·150·182에서 returnTo를 검사 없이 쓰던 자리다.
+ghsa_b,GHSA-4w8f-hjm9-xwgf,s3file.forms.S3FileInputMixin.build_attrs,정답 아님,설계상 아님,폼 위젯을 그릴 때 업로드 폴더 서명(data-s3f-signature)을 만들어 브라우저로 내보내기만 한다. 공격 입력(POST 경로)을 받는 쪽은 middleware.py:18-19·27-36이고 build_attrs(forms.py:33-54)는 검사 값을 만들어 주는 반대편이다.
+ghsa_b,GHSA-4w8f-hjm9-xwgf,s3file.forms.S3FileInputMixin,정답 아님,설계상 아님,"이 클래스에서 바뀐 것은 클래스 속성 upload_path 계산(forms.py:19-22, storage.location→storage.aws_location 기준)과 build_attrs 서명 추가뿐으로, 서명 검사에 쓸 업로드 폴더 값을 맞추는 위젯 쪽이다. 공격 경로를 열던 코드는 미들웨어에 있다."
+ghsa_b,GHSA-74w3-2r77-fw5h,consoleme.lib.defaults.SELF_SERVICE_IAM_DEFAULTS,정답 아님,설계상 아님,"함수가 아닌 기본 설정 YAML 상수로, 바뀐 것은 자리표시자 문법을 ""{from_address}""→""${from_address}""로 새 Template 방식에 맞춘 것뿐이다(defaults.py:196). 형식만 맞춤."
+ghsa_b,GHSA-xhp9-4947-rq78,bottle.BaseRequest.POST,정답 아님,정답이 틀림,"두 연결 커밋 어디에서도 바뀌지 않았다(e140e1b는 _handle만, a2b0ee6은 __version__만 수정). 고치기 전 소스 bottle.py:1215의 POST는 폼 본문 파싱으로, 권고의 '이른 요청 바인딩 중 오류 처리'(_handle의 try 바깥 PATH_INFO 처리)와 무관하다."
+ghsa_b,GHSA-xhp9-4947-rq78,bottle.CherryPyServer,정답 아님,정답이 틀림,두 연결 커밋 어디에서도 바뀌지 않았다. 고치기 전 소스 bottle.py:2794의 CherryPyServer는 서버 어댑터(run에서 CherryPyWSGIServer 기동)일 뿐 _handle의 오류 처리 순서와 무관하다.
+ghsa_b,GHSA-mjcr-rqjg-rhg3,datasette_indieauth.indieauth_page,정답 아님,설계상 아님,"이 함수의 변경은 서명 쿠키에 ""m"": me를 추가 저장한 것뿐(diff @@ -59,6 +60,7, 고치기 전 datasette_indieauth/__init__.py:57-65)으로, 새 검사에 쓸 원래 me 값을 모으기만 한다. 반환된 me를 믿는 취약 동작과 새 검사는 모두 indieauth_done에 있다."
