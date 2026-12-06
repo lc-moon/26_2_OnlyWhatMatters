@@ -117,6 +117,13 @@ FEATURES = {
                                   # 꺼 둠(D-033): 설치 설정을 넣는 방법을 다 읽지 못해 잘못 빼면 누락이다 — 느려져도 전부 읽는다
     "const_branch": True,         # 부르는 곳이 글자 그대로 넘긴 값(False·None 등)으로는 불리는 함수의 분기(if rational is None:)에
                                   # 절대 못 들어가면 그 호출은 약한 연결 — 본시험 감사 과대 중 "앞에서 넘긴 값 때문에 못 들어가는 분기"
+    # 공개 이름 확인(12/5, D-041) 뒤 엔진 빈틈 고치기
+    "with_enter": True,           # `with C(...) as v:`의 v는 C.__enter__가 self를 돌려주면 C 객체 → v.m()을 확정 호출로 잇는다
+                                  # (__enter__가 다른 클래스를 돌려주면 그 클래스, 색인에 없거나 모르면 지금처럼 추정)
+    "override_self_ctx": True,    # self.m()이 하위 클래스 X의 m으로 가는 재정의 연결도, 그 위에서 X(또는 그 하위) 메서드가
+                                  # self로 부르면 self가 X이므로 확정 → 그 길에 한해 강하게(부모 메서드끼리 self로 이어지는 동안은 조건부로 기다림)
+    "depends_direct": True,       # FastAPI `Depends(f)`·`Security(f)` 기본값으로만 f에 닿은 함수를 다른 코드가 그 매개변수를 채워
+                                  # 직접 부르면 f는 실행되지 않는다 → 그런 호출만 약한 연결(라우트로 불릴 때는 그대로)
 }
 # 5단계 규칙 스위치 전체(시험에서 한꺼번에 끄고 하나씩 켜 보는 데 쓴다)
 STEP5_RULES = ("factory_needs_ctor", "override_weak", "class_reg_needs_ctor", "ref_weak", "arg_weak", "nested_weak",
@@ -794,14 +801,14 @@ class Def:
 class Edge:
     user: str          # 쓰는 쪽 정의
     kind: str          # resolved / guess / string / string_name / annotation(실행될 수 있는 타입 표시) / dynamic
-    how: str = "call"  # call(호출) / arg(다른 호출의 인자로 넘김) / ref(그 밖에 값으로 씀) / override(self.m()이 닿는 하위 클래스의 m)
+    how: str = "call"  # call(호출) / arg(다른 호출의 인자로 넘김) / ref(그 밖에 값으로 씀) / override(self.m()이 닿는 하위 클래스의 m) / override_ref(self.m을 값으로만 씀)
     fanout: int = 1    # 추정 연결이 같은 이름의 정의 몇 개와 이어졌나(클수록 잡음)
     nested: bool = False  # 바깥 함수가 직접 부르지 않는 안쪽 함수(콜백·라우트) 몸통에서 나온 연결
 
     def strong(self, target_kind):
         """강한 연결인가: 확정 호출, import(모듈 최상위 코드를 실행), 또는 함수·메서드를 값으로 넘기는 등록.
         클래스를 값으로 넘기는 것은 약하다."""
-        if (self.how == "override" and FEATURES["override_weak"]) or (self.nested and FEATURES["nested_weak"]):
+        if (self.how in ("override", "override_ref") and FEATURES["override_weak"]) or (self.nested and FEATURES["nested_weak"]):
             return False
         if self.how == "reg_data":               # 등록이 아닌 메서드에 데이터를 넘김 — 실행된다고 확신할 수 없다
             return False
@@ -1022,6 +1029,9 @@ class Index:
         self.dunder_users = defaultdict(set)
         # (불리는 함수, 부르는 정의) → [(부르는 곳이 놓인 분기 조건, 넘긴 글자 그대로의 값 {매개변수: 값} 또는 None)] — const_branch
         self.callsites = defaultdict(list)
+        self.passed = defaultdict(list)         # (불리는 함수, 부르는 정의) → [넘긴 매개변수 이름 집합 | None(*args·**kwargs라 모름)]
+        self.depends = defaultdict(dict)        # 함수 → {Depends(f)로 받은 f: {매개변수 이름}} (depends_direct)
+        self.self_calls = set()                 # (불리는 정의, 부르는 정의) — self.f()·super().f()로 부름(override_self_ctx는 이것만 씀)
         self.trees = {}
         self.stub_returns = {}                  # .pyi에 적힌 반환 타입(정의 qname → 타입 경로)
         self.unparsed = []                      # 문법 오류로 읽지 못한(또는 분석이 멈춘) 모듈 파일 — 그 안의 경로를 놓쳤을 수 있다
@@ -1901,6 +1911,15 @@ class Index:
                     cs = self._value_classes(d, n.value)
                     if len(cs) == 1:
                         local_types.setdefault(n.targets[0].id, cs.pop())
+            if FEATURES["with_enter"] and d:
+                for n in ast.walk(node):
+                    if isinstance(n, (ast.With, ast.AsyncWith)):
+                        for it in n.items:
+                            if isinstance(it.optional_vars, ast.Name):
+                                cs = self._value_classes(d, it.context_expr)
+                                c = self._enter_class(cs.pop(), isinstance(n, ast.AsyncWith)) if len(cs) == 1 else None
+                                if c:
+                                    local_types.setdefault(it.optional_vars.id, c)
             local_alts = {}
             if FEATURES["types"]:
                 for n in ast.walk(node):
@@ -1929,6 +1948,21 @@ class Index:
         if as_call:
             v.calls.add(id(node))                # 데코레이터 이름(@register)은 함수를 넘겨 부르는 호출이다
         v.visit(node)
+
+    def _enter_class(self, cls, is_async=False):
+        """`with cls(...) as v`에서 v의 클래스: __enter__(__aenter__)가 모든 return에서 self를 돌려주면 cls,
+        돌려주는 클래스를 하나로 알면 그 클래스. __enter__가 색인에 없거나(바깥 패키지의 부모) 모르면 None(추정으로 남김)."""
+        enter = self.lookup_attr(cls, "__aenter__" if is_async else "__enter__")
+        d = self.defs.get(enter) if enter else None
+        if d is None or not isinstance(d.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return None
+        rets = [n.value for n in _walk_own_body(d.node) if isinstance(n, ast.Return)]
+        a = d.node.args
+        first = (a.posonlyargs + a.args)[0].arg if (a.posonlyargs + a.args) else None
+        if rets and first and all(isinstance(v, ast.Name) and v.id == first for v in rets):
+            return cls
+        cs = self.returns.get(enter, set())
+        return next(iter(cs)) if len(cs) == 1 else None
 
     # ── 5. 고친 줄 → 정의 ────────────────────────────────
     def attr_names(self):
@@ -2002,6 +2036,8 @@ class _RefVisitor(ast.NodeVisitor):
             self.visit(d)
         for x in node.args.defaults + [k for k in node.args.kw_defaults if k is not None]:
             self.visit(x)
+        if outer and FEATURES["depends_direct"]:
+            self._depends_defaults(node)
         if outer:
             self.local_names, self.local_types = saved
             # 이 함수 안에서 이름으로 직접 부르는 것 — 안쪽 함수가 여기 있으면 그 몸통은 실제로 실행된다
@@ -2025,6 +2061,38 @@ class _RefVisitor(ast.NodeVisitor):
             self.idx._nested -= inner
 
     visit_AsyncFunctionDef = visit_FunctionDef
+
+    def _depends_defaults(self, fn):
+        """`def route(user=Depends(check))` — 프레임워크가 요청을 처리할 때만 check를 실행해 user를 채운다(depends_direct)."""
+        a = fn.args
+        pos = a.posonlyargs + a.args
+        pairs = list(zip(pos[len(pos) - len(a.defaults):], a.defaults)) + list(zip(a.kwonlyargs, a.kw_defaults))
+        for prm, dv in pairs:
+            if not (isinstance(dv, ast.Call) and dv.args and (_dotted(dv.func) or "").rsplit(".", 1)[-1] in ("Depends", "Security")):
+                continue
+            f = _dotted(dv.args[0])
+            q = self.idx._resolve_in_scope(self.mod, f, self.local_imports) if f else None
+            if q:
+                self.idx.depends[self.user].setdefault(q, set()).add(prm.arg)
+
+    def _record_passed(self, node):
+        """부르는 곳이 채운 매개변수 이름(depends_direct). *args·**kwargs로 넘기면 무엇을 채웠는지 몰라 None."""
+        d = _dotted(node.func)
+        if not d or d.split(".")[0] in self.local_names | self.self_names:
+            return
+        q = self.idx._resolve_in_scope(self.mod, d, self.local_imports)
+        fn = self.idx.defs.get(q)
+        if fn is None or fn.kind not in ("function", "method") or not isinstance(fn.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+        if any(isinstance(x, ast.Starred) for x in node.args) or any(k.arg is None for k in node.keywords):
+            self.idx.passed[(q, self.user)].append(None)
+            return
+        a = fn.node.args
+        pos = a.posonlyargs + a.args
+        if fn.kind == "method" and isinstance(node.func, ast.Attribute) and pos:
+            pos = pos[1:]
+        given = {p.arg for p, _ in zip(pos, node.args)} | {k.arg for k in node.keywords}
+        self.idx.passed[(q, self.user)].append(given)
 
     def visit_AnnAssign(self, node):
         if node.value is not None:
@@ -2060,6 +2128,8 @@ class _RefVisitor(ast.NodeVisitor):
     def visit_Call(self, node):
         if FEATURES["const_branch"]:
             self._record_callsite(node)
+        if FEATURES["depends_direct"]:
+            self._record_passed(node)
         f = node.func
         if (isinstance(f, ast.Attribute) and f.attr in ("format", "format_map") and isinstance(f.value, ast.Constant)
                 and isinstance(f.value.value, str)
@@ -2604,7 +2674,7 @@ class _RefVisitor(ast.NodeVisitor):
         attrs.reverse()
         idx, how = self.idx, self._how(node)
         if isinstance(base, ast.Name) and base.id in self.self_names and self.cls:
-            self._chain(self.cls, attrs, how, overrides=True)
+            self._chain(self.cls, attrs, how, overrides=True, via_self=True)
             return
         if isinstance(base, ast.Name) and base.id in self.local_types:
             self._chain(self.local_types[base.id], attrs, how, overrides=True)
@@ -2620,6 +2690,8 @@ class _RefVisitor(ast.NodeVisitor):
         if isinstance(base, ast.Call) and isinstance(base.func, ast.Name) and base.func.id == "super" and self.cls:
             for b in idx.bases.get(self.cls, []):
                 idx._link(idx.lookup_attr(b, attrs[0]), self.user, "resolved", how)
+                if len(attrs) == 1 and how == "call" and idx.lookup_attr(b, attrs[0]):
+                    idx.self_calls.add((idx.lookup_attr(b, attrs[0]), self.user))   # super().f() — 받는 객체가 self
             # 다중 상속에서 super()는 객체의 실제 클래스 MRO에서 다음 클래스로 간다 — 하위 클래스가 함께 상속한 형제 클래스(약하게)
             for sib in _mro_siblings(idx, self.cls):
                 idx._link(idx.lookup_attr(sib, attrs[0]), self.user, "guess", how)
@@ -2658,7 +2730,7 @@ class _RefVisitor(ast.NodeVisitor):
         for name in ("__getattr__", "__getattribute__", "__get__"):   # 속성이 서술자면 그 클래스의 __get__
             self.idx.dunder_users[name].add(self.user)
 
-    def _chain(self, cls, attrs, how, overrides):
+    def _chain(self, cls, attrs, how, overrides, via_self=False):
         """클래스를 아는 객체의 속성 경로(self.a.b(), p.parse()): 속성 타입을 따라 확정으로 잇고, 끊기면 추정.
         클래스에 __getattribute__가 있으면 속성을 읽을 때마다, 없는 속성이면 __getattr__가 실행된다 → 확정으로 잇는다(D-023)."""
         idx, cur = self.idx, cls
@@ -2679,7 +2751,7 @@ class _RefVisitor(ast.NodeVisitor):
                     and (not m or (m in idx.defs and idx.defs[m].kind == "class"))):
                 # 부모는 self.spec = ...(인스턴스 속성, 타입 표시면 그 클래스로 풀림)인데
                 # 하위 클래스가 같은 이름 property·메서드로 덮어쓴 경우(pluggy _SubsetHookCaller.spec)
-                self._overrides(cur, a)
+                self._overrides(cur, a, last and how == "call", via_self and i == 0)
             if not m:
                 if cur and idx.defs.get(cur) and idx.defs[cur].kind == "class":
                     # 색인에 없는 속성은 __init__에서 만든 인스턴스 속성일 수도 있어(그러면 __getattr__는 안 돈다) 약한 연결.
@@ -2698,17 +2770,21 @@ class _RefVisitor(ast.NodeVisitor):
                 return
             if m in idx.defs and idx.defs[m].kind != "class":
                 idx._link(m, self.user, "resolved", how if last else "ref")
+                if via_self and i == 0 and last and how == "call":
+                    idx.self_calls.add((m, self.user))   # self.f() — 받는 객체가 self
                 if overrides and (i == 0 or FEATURES["types"]):
-                    self._overrides(cur, a)
+                    self._overrides(cur, a, last and how == "call", via_self and i == 0)
                 nxt = idx.returns.get(m, set()) if idx.defs[m].kind in ("function", "method") else set()
                 cur = next(iter(nxt)) if len(nxt) == 1 else None
             else:
                 cur = m                         # self 속성의 클래스(attr_types)로 이어 간다
 
-    def _overrides(self, cls, name):
+    def _overrides(self, cls, name, called=True, via_self=False):
         """self.m()은 하위 클래스가 덮어쓴 m일 수도 있다 → 하위 클래스의 m도 확정으로 잇는다.
         하위 클래스가 직접 정의하지 않아도, 함께 상속한 다른 부모(믹스인)의 m이 먼저 올 수 있다
-        (class Identifier(NameAliasMixin, TokenList)에서 TokenList 메서드의 self.get_alias() → NameAliasMixin.get_alias, sqlparse)."""
+        (class Identifier(NameAliasMixin, TokenList)에서 TokenList 메서드의 self.get_alias() → NameAliasMixin.get_alias, sqlparse).
+        called=False: self.m을 부르지 않고 값으로만 씀(d['k'] = self.m) → override_ref. 부른 쪽 문맥으로 확정으로 올리지 않는다
+        (override_self_ctx는 "self.m()을 실제로 부를 때"만 맞는 규칙, 12/6 감사 표본에서 django formfield가 이 경우)."""
         seen, q = set(), deque(self.idx.subclasses.get(cls, []))
         while q:
             c = q.popleft()
@@ -2717,7 +2793,9 @@ class _RefVisitor(ast.NodeVisitor):
             seen.add(c)
             m = f"{c}.{name}" if f"{c}.{name}" in self.idx.defs else self.idx.lookup_attr(c, name)
             if m and m in self.idx.defs and self.idx.defs[m].kind in ("function", "method"):
-                self.idx._link(m, self.user, "resolved", "override")   # 강도는 호출과 같다(Edge.strong) — 연결 종류만 구분
+                self.idx._link(m, self.user, "resolved", "override" if called else "override_ref")   # 강도는 Edge.strong — 연결 종류만 구분
+                if called and via_self:
+                    self.idx.self_calls.add((m, self.user))
             q.extend(self.idx.subclasses.get(c, []))
 
     def visit_Constant(self, node):
@@ -2747,11 +2825,13 @@ class Trace:
     clean: dict = field(default_factory=dict)      # 우연일 수 있는 연결(같은 이름 둘 이상의 추정·문자열 이름)을 빼고 닿은 정의
     reached: dict = field(default_factory=dict)    # 약한 연결까지 포함해 닿은 정의 → (깊이, 어디서 왔나, 연결 종류)
     dead_ends: list = field(default_factory=list)  # 쓰는 곳이 없는 비공개 정의 — "막힌 곳"
+    cond: dict = field(default_factory=dict)       # (override_self_ctx) 강한 추적 중 "self가 하위 클래스 X여야 함" 조건을 달고 지나간
+                                                   # 정의 — 그 자체는 즉시가 아니다(strong에 없음). 경로 설명용으로만 남긴다
 
 
 def _edge_label(e):
     if e.kind == "resolved":
-        return {"call": "호출", "import": "import 실행", "override": "재정의", "arg": "인자로 넘김",
+        return {"call": "호출", "import": "import 실행", "override": "재정의", "override_ref": "재정의(값 참조)", "arg": "인자로 넘김",
                 "type_import": "TYPE_CHECKING import", "route": "라우트 등록",
                 "reg_data": "메서드에 값 넘김"}.get(e.how, "값으로 참조")
     return ({"guess": "추정", "string": "문자열경로", "string_name": "문자열이름", "annotation": "타입표시",
@@ -3007,6 +3087,8 @@ def trace(idx, seeds, max_fanout=None):
         # 불러야 실행된다. 이 클래스의 객체반환함수는 약한 연결로 둔다(factory_needs_ctor). 다른 강한 길로도 닿으면 해제
         obj_only = set()
         cond_of = {}                             # 강한 길로 닿은 정의 → 시작점에 닿으려면 참이어야 하는 자기 매개변수 조건들(None = 조건 없음)
+        self_of = {}                             # (override_self_ctx) 재정의 연결로 조건부로 닿은 정의 → self가 이 클래스(또는 하위)여야 함
+        dep_of = {}                              # (depends_direct) Depends(f) 기본값으로만 닿은 함수 → 그 매개변수 이름들
         for s in seeds:
             if only_strong is True and FEATURES["test_weak"] and _is_example(idx.defs[s].path):
                 # 시험·예제 폴더 이름인데 설치 여부를 몰라 색인에 남은 파일의 시작점 — 지우지 않고 판단 불가에서만 출발
@@ -3074,6 +3156,9 @@ def trace(idx, seeds, max_fanout=None):
                         if merged != cond_of[n]:
                             cond_of[n] = merged          # 다른 길(조건 없음·다른 조건)로도 닿음 → 부르는 곳을 다시 따진다
                             q.append(n)
+            mark = {}
+            if only_strong is True and (FEATURES["override_self_ctx"] or FEATURES["depends_direct"]):
+                raw, mark = _context_steps(idx, cur, raw, self_of.get(cur), dep_of.get(cur))
             steps = [(n, strong, lab) for n, strong, lab in raw if (strong or not only_strong) and n in idx.defs]
             if only_strong is None:              # clean: 우연일 수 있는 연결 빼기
                 steps = [x for x in steps if not (x[2].startswith(GUESS_LABELS) and not x[2].endswith("(1)"))]
@@ -3098,10 +3183,65 @@ def trace(idx, seeds, max_fanout=None):
                     t.dead_ends.append(cur)
                 steps += [(n, "동적호출") for n in dict.fromkeys(dyn)]
             for n, lab in steps:
+                mk = mark.get(n)
                 if n not in out:
                     out[n] = (depth + 1, cur, lab)
+                    if mk:
+                        (self_of if mk[0] == "self" else dep_of)[n] = mk[1]
                     q.append(n)
+                elif only_strong is True and mk is None and (n in self_of or n in dep_of):
+                    self_of.pop(n, None)         # 조건 없는 강한 길로도 닿음 → 조건을 풀고 한 번 더 펼친다
+                    dep_of.pop(n, None)
+                    out[n] = (depth + 1, cur, lab)
+                    q.append(n)
+        if only_strong is True:
+            for n in self_of:                    # 조건이 끝내 풀리지 않은 정의는 즉시가 아니다
+                if n not in seeds and n in out:
+                    t.cond[n] = out.pop(n)
     return t
+
+
+def _context_steps(idx, cur, raw, self_cls, dep_params):
+    """강한 추적에서 부른 쪽 문맥으로 연결 강도를 고친다 → (고친 raw, {다음 정의: ("self", 클래스) | ("dep", 매개변수) | None}).
+    - override_self_ctx: 부모 A의 메서드 f가 self.m()을 부르는데 m이 하위 클래스 X에서 덮어써졌다(cur = X.m, 재정의 연결 → A.f).
+      self가 X일지는 모르므로 그 자체로는 약하지만, A.f를 X(또는 그 하위) 메서드가 호출하면 self는 X다 → 그 호출부터 강하게.
+      그 사이에 A의 조상 메서드끼리 self로 이어지는 동안은 "self가 X여야 함" 조건을 달고 기다린다(조건부 정의의 다른 연결은 약하게)
+    - depends_direct: Depends(f) 기본값으로만 닿은 함수(cur)를, 매개변수를 직접 채워 부르는 호출에서는 f가 실행되지 않는다 → 약하게"""
+    d = idx.defs[cur]
+    out, mark = [], {}
+
+    def note(n, mk):
+        if n in mark and mark[n] is None:
+            return                               # 조건 없이 강한 연결이 이미 있음
+        mark[n] = mk if mk is None or n not in mark else mark[n]
+
+    for n, s, lab in raw:
+        nd = idx.defs.get(n)
+        cls = nd.parent if nd is not None and nd.kind == "method" else None
+        mk = None
+        if self_cls is not None:
+            # 조건부 정의: self가 self_cls인 길만 확정
+            via_self = (cur, n) in idx.self_calls   # 받는 객체가 self — b = Base(); b.f()는 self가 Base라 조건을 못 푼다
+            if lab == "호출" and s and via_self and cls and (cls == self_cls or cls in _descendants(idx, self_cls)):
+                pass                             # self_cls(또는 하위) 메서드가 부름 → self 확정, 조건 풀림
+            elif lab in ("호출", "재정의") and via_self and cls and cls in _ancestors(idx, self_cls) and (s or lab == "재정의"):
+                s, mk = True, ("self", self_cls)  # 아직 조상 메서드 — 조건을 이어 단다
+            else:
+                s = False
+        else:
+            if (FEATURES["override_self_ctx"] and not s and lab == "재정의" and d.kind == "method" and cls
+                    and d.parent and d.parent in _descendants(idx, cls) and (cur, n) in idx.self_calls):
+                s, mk = True, ("self", d.parent)
+            if dep_params is not None and s and lab == "호출":
+                sites = idx.passed.get((cur, n))
+                if sites and all(x is not None and dep_params <= x for x in sites):
+                    s = False                    # 모든 직접 호출이 Depends 매개변수를 채움 → f는 실행되지 않음
+            if FEATURES["depends_direct"] and s and lab == "인자로 넘김" and cur in idx.depends.get(n, {}):
+                mk = ("dep", idx.depends[n][cur])
+        out.append((n, s, lab))
+        if s:
+            note(n, mk)
+    return out, mark
 
 
 def path_of(t, q, strong=False):
@@ -3109,7 +3249,7 @@ def path_of(t, q, strong=False):
     table = t.strong if strong else t.reached
     out = []
     while q is not None:
-        depth, prev, lab = table[q]
+        depth, prev, lab = table[q] if q in table or not strong else t.cond[q]
         out.append((q, lab))
         q = prev
     return out[::-1]
