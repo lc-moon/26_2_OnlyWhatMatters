@@ -14,6 +14,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -48,6 +49,7 @@ async def lifespan(app):
         log.warning("설정 확인: %s", p)
     db.init()
     db.fail_unfinished()
+    jobs.clean_leftovers()      # 지난번에 프로세스가 죽어 남은 받은 소스(임시 폴더)를 지운다
     stop = threading.Event()
     threading.Thread(target=jobs.watch_loop, args=(stop,), daemon=True, name="owm-watch").start()
     yield
@@ -57,7 +59,8 @@ async def lifespan(app):
 if not config.SECRET_KEY:
     raise SystemExit("backend/.env에 SECRET_KEY가 없습니다. 만들기: py -c \"import secrets;print(secrets.token_urlsafe(32))\"")
 
-app = FastAPI(title="OnlyWhatMatters", lifespan=lifespan)
+# API 문서(/docs·/openapi.json)는 공개하지 않는다 — 공격자에게 요청 목록을 그대로 보여 줄 이유가 없다
+app = FastAPI(title="OnlyWhatMatters", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 # 배포(https 주소)에서는 로그인 쿠키를 암호화된 연결로만 보낸다 — 로컬(http://localhost)에서는 꺼 둔다
 app.add_middleware(SessionMiddleware, secret_key=config.SECRET_KEY, same_site="lax", max_age=8 * 3600,
                    session_cookie="owm_session", https_only=config.PUBLIC_URL.startswith("https://"))
@@ -77,6 +80,21 @@ def same_site(x_owm: str = Header(default="")):
     """상태를 바꾸는 요청은 우리 화면이 붙이는 헤더가 있어야 받는다(다른 사이트는 이 헤더를 붙여 보낼 수 없다)."""
     if x_owm != "1":
         raise HTTPException(403, "잘못된 요청")
+
+
+_hits, _hits_lock = {}, threading.Lock()
+
+
+def allow(key, n, seconds):
+    """같은 key로 seconds초 안에 n번까지만 허락한다(서버 하나라 메모리로 센다)."""
+    now = time.time()
+    with _hits_lock:
+        recent = [t for t in _hits.get(key, []) if now - t < seconds]
+        ok = len(recent) < n
+        if ok:
+            recent.append(now)
+        _hits[key] = recent
+        return ok
 
 
 def token_of(u):
@@ -143,6 +161,10 @@ def callback(request: Request, code: str = "", state: str = ""):
 
 @app.post("/api/auth/logout", dependencies=[Depends(same_site)])
 def logout(request: Request):
+    # 확인된 알림 신청이 없으면 감시에 토큰이 필요 없으니 저장한 GitHub 토큰도 지운다
+    uid = request.session.get("uid")
+    if uid and not any(s["confirmed"] for s in db.user_subscriptions(uid)):
+        db.forget_token(uid)
     request.session.clear()
     return {"ok": True}
 
@@ -207,6 +229,9 @@ def subscribe(body: SubIn, u=Depends(current_user)):
     if not mailer.valid_email(email):
         raise HTTPException(400, "이메일 주소 형식이 아닙니다")
     info = checked_repo(u, body.repo)
+    # 확인 메일 폭탄 막기: 사용자마다 10분에 3통, 서비스 전체로 1시간에 100통(보내는 Gmail 한도·정지 대비)
+    if not allow(("mail", u["id"]), 3, 600) or not allow(("mail-all",), 100, 3600):
+        raise HTTPException(429, "확인 메일을 너무 자주 보냈습니다. 10분쯤 뒤에 다시 시도해 주세요")
     confirm, _ = db.upsert_subscription(u["id"], info["full_name"], email)
     where = mailer.confirm_mail(email, info["full_name"], confirm)
     return {"ok": True, "mail": "sent" if where == "sent" else "file", "file": "" if where == "sent" else where}
@@ -225,7 +250,8 @@ def check_now(body: RepoIn, u=Depends(current_user)):
     s = subs.get(body.repo)
     if not s or not s["confirmed"]:
         raise HTTPException(400, "확인된 알림 신청이 없습니다")
-    jobs.pool.submit(jobs.watch_once, True, (u["id"], body.repo))
+    if not jobs.check_now(u["id"], body.repo):
+        raise HTTPException(429, "이미 검사 중입니다. 끝난 뒤 다시 눌러 주세요")
     return {"ok": True}
 
 

@@ -5,6 +5,7 @@
 
 import re
 import smtplib
+import ssl
 import time
 from email.message import EmailMessage
 
@@ -25,7 +26,7 @@ def send(to, subject, text):
     msg.set_content(text)
     if config.SMTP_HOST:
         with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=30) as s:
-            s.starttls()
+            s.starttls(context=ssl.create_default_context())   # 인증서·호스트 이름을 확인해야 중간자가 비밀번호를 못 가로챈다
             if config.SMTP_USER:
                 s.login(config.SMTP_USER, config.SMTP_PASSWORD)
             s.send_message(msg)

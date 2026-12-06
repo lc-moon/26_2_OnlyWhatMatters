@@ -51,6 +51,10 @@ WATCH_SECONDS = int(_get("WATCH_SECONDS", "600") or 600)   # 시연 때는 5초�
 
 # 저장소 받기 한도 — 너무 큰 저장소로 서버가 멈추지 않게(넘으면 일부만 보지 않고 분석을 멈춘다)
 MAX_ARCHIVE_MB = 200
+# 압축 폭탄 대비: 받은 tarball은 작아도 풀면 커질 수 있다. 넘으면 일부만 보지 않고 분석을 멈춘다(빠뜨리면 '여유 있음' 오판)
+MAX_FILE_MB = 5           # 풀어 쓸 파일 하나
+MAX_TOTAL_MB = 200        # 풀어 쓸 파일 합계
+MAX_FILES = 20000         # 풀어 쓸 파일 수
 
 
 def fernet_key():

@@ -138,6 +138,18 @@ def _included(text, base):
     return out
 
 
+def _check_sizes(members, want):
+    """풀기 전에 tar 머리에 적힌 크기로 상한을 본다. 넘으면 일부만 분석하지 않고 멈춘다
+    (파일을 건너뛰면 그 안의 취약 함수 호출을 놓쳐 '여유 있음'으로 잘못 나올 수 있다)."""
+    if len(want) > config.MAX_FILES:
+        raise GitHubError(f"분석할 파일이 {config.MAX_FILES}개를 넘어 분석하지 않음")
+    big = next((rel for rel in want if members[rel].size > config.MAX_FILE_MB * 1024 * 1024), None)
+    if big:
+        raise GitHubError(f"{config.MAX_FILE_MB}MB가 넘는 파일이 있어 분석하지 않음: {big}")
+    if sum(members[rel].size for rel in want) > config.MAX_TOTAL_MB * 1024 * 1024:
+        raise GitHubError(f"분석할 파일 합계가 {config.MAX_TOTAL_MB}MB를 넘어 분석하지 않음")
+
+
 def fetch_sources(token, full_name, sha, dest):
     """tarball을 받아 의존성 파일·.py·pyvenv.cfg만 dest에 쓴다. 쓴 파일 수를 돌려준다.
     가상환경 폴더를 엔진이 알아보려면 pyvenv.cfg가 있어야 해서 그것도 쓴다(설정 글자 몇 줄)."""
@@ -165,6 +177,7 @@ def fetch_sources(token, full_name, sha, dest):
         want = {rel for rel in members
                 if rel.endswith(".py") or is_dep_file(rel.rsplit("/", 1)[-1]) or rel.endswith("/pyvenv.cfg")
                 or rel == "pyvenv.cfg"}
+        _check_sizes(members, want)
         # requirements의 -r 이 가리키는 다른 .txt도 함께 써야 의존성을 빠뜨리지 않는다
         todo = [rel for rel in want if rel.lower().endswith(".txt")]
         while todo:
@@ -173,6 +186,7 @@ def fetch_sources(token, full_name, sha, dest):
             for inc in _included(text, posixpath.dirname(rel)):
                 if inc in members and inc not in want:
                     want.add(inc)
+                    _check_sizes(members, want)     # 읽기 전에 크기부터 본다
                     todo.append(inc)
         for rel in want:
             target = dest.joinpath(*rel.split("/"))

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from . import config, db, engine, github, mailer
 
@@ -18,6 +19,35 @@ log = logging.getLogger("owm.jobs")
 pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="owm-analysis")
 _engine_lock = threading.Lock()   # 엔진은 한 번에 하나씩(캐시 파일을 같이 쓰므로)
 _watch_lock = threading.Lock()
+
+
+TMP_PREFIX = "owm-src-"          # 받은 소스를 두는 임시 폴더 이름 앞부분(남은 것 지울 때 이것만 지운다)
+_checking, _checking_lock = set(), threading.Lock()
+MAX_CHECKS = 3                    # 동시에 도는 "지금 다시 검사" 수(대기열이 끝없이 쌓이지 않게)
+
+
+def clean_leftovers():
+    """프로세스가 분석 도중 죽으면(메모리 부족·재시작) finally가 못 돌아 받은 소스가 남는다. 시작할 때 지운다."""
+    for p in Path(tempfile.gettempdir()).glob(TMP_PREFIX + "*"):
+        shutil.rmtree(p, ignore_errors=True)
+
+
+def check_now(user_id, repo):
+    """'지금 다시 검사': 같은 저장소가 이미 검사 중이거나 동시 검사가 많으면 거절(False)."""
+    key = (user_id, repo)
+    with _checking_lock:
+        if key in _checking or len(_checking) >= MAX_CHECKS:
+            return False
+        _checking.add(key)
+
+    def run():
+        try:
+            watch_once(True, key)
+        finally:
+            with _checking_lock:
+                _checking.discard(key)
+    pool.submit(run)
+    return True
 
 
 class NeedLogin(Exception):
@@ -46,7 +76,7 @@ def user_token(user_id):
 
 def run_analysis(aid, user_id, repo, sha=None):
     """분석 하나를 끝까지 돌린다. 결과(dict)를 돌려주고, 실패하면 None."""
-    tmp = tempfile.mkdtemp(prefix="owm-")
+    tmp = tempfile.mkdtemp(prefix=TMP_PREFIX)
     try:
         db.update_analysis(aid, status="fetching")
         token = user_token(user_id)

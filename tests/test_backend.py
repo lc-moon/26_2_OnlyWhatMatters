@@ -79,6 +79,21 @@ class FetchTest(unittest.TestCase):
         got = self.fetch({"ok.py": "", "../evil.py": ""}, links=[("link.py", "/etc/passwd")])
         self.assertEqual(got, ["ok.py"])
 
+    def test_bomb_limits(self):
+        # 풀면 커지는 저장소는 일부만 보지 않고 분석을 멈춘다(파일을 건너뛰면 호출을 놓칠 수 있다)
+        with mock.patch.object(config, "MAX_FILE_MB", 0.001):
+            with self.assertRaises(github.GitHubError):
+                self.fetch({"big.py": "x" * 2000, "ok.py": ""})
+        with mock.patch.object(config, "MAX_FILES", 2):
+            with self.assertRaises(github.GitHubError):
+                self.fetch({"a.py": "", "b.py": "", "c.py": ""})
+        with mock.patch.object(config, "MAX_TOTAL_MB", 0.002):
+            with self.assertRaises(github.GitHubError):
+                self.fetch({"a.py": "x" * 1500, "b.py": "x" * 1500})
+        with mock.patch.object(config, "MAX_FILE_MB", 0.001):   # -r 로 따라간 파일도 읽기 전에 본다
+            with self.assertRaises(github.GitHubError):
+                self.fetch({"requirements.txt": "-r big.txt\n", "big.txt": "a==1\n" * 400})
+
 
 class RedactTest(unittest.TestCase):
     def test_hides_secrets_in_access_log(self):
@@ -148,11 +163,68 @@ class OwnerTest(unittest.TestCase):
         self.c2.post("/api/subscriptions/delete", json={"repo": "me/repo"}, headers=H)
         self.assertEqual(len(self.c1.get("/api/subscriptions").json()["subscriptions"]), 1)
 
+    def test_mail_rate_limit(self):
+        H = {"X-OWM": "1"}
+        main._hits.clear()
+        codes = [self.c1.post("/api/subscriptions", json={"repo": "me/repo", "email": "me@example.com"},
+                              headers=H).status_code for _ in range(4)]
+        self.assertEqual(codes, [200, 200, 200, 429])
+        main._hits.clear()
+
+    def test_api_docs_hidden(self):
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            self.assertEqual(self.c1.get(path).status_code, 404, path)
+
     def test_token_encrypted(self):
         with db.conn() as c:
             row = c.execute("SELECT token_enc FROM users WHERE id=1").fetchone()
         self.assertNotIn("tok-c1", row["token_enc"])
         self.assertEqual(db.dec(row["token_enc"]), "tok-c1")
+
+
+class JobsTest(unittest.TestCase):
+    def test_check_now_rejects_duplicate(self):
+        with mock.patch.object(jobs.pool, "submit", lambda *a, **k: None):   # 끝나지 않은 채로 둔다
+            self.assertTrue(jobs.check_now(1, "me/repo"))
+            self.assertFalse(jobs.check_now(1, "me/repo"))
+        jobs._checking.clear()
+
+    def test_clean_leftovers_only_ours(self):
+        mine = tempfile.mkdtemp(prefix=jobs.TMP_PREFIX)
+        other = tempfile.mkdtemp(prefix="owm-other-")
+        jobs.clean_leftovers()
+        self.assertFalse(Path(mine).exists())
+        self.assertTrue(Path(other).exists())
+        shutil.rmtree(other)
+
+    def test_mail_tls_verifies_certificate(self):
+        import ssl
+        from backend import mailer
+        seen = {}
+
+        class FakeSMTP:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def starttls(self, context=None):
+                seen["ctx"] = context
+
+            def login(self, *a):
+                pass
+
+            def send_message(self, *a):
+                pass
+
+        with mock.patch.object(config, "SMTP_HOST", "smtp.example.com"), mock.patch.object(mailer.smtplib, "SMTP", FakeSMTP):
+            mailer.send("a@example.com", "s", "t")
+        self.assertEqual(seen["ctx"].verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(seen["ctx"].check_hostname)
 
 
 class ResetTest(unittest.TestCase):
