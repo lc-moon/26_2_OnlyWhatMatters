@@ -32,6 +32,19 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── llm_tags.py          LLM 답 확인(목록 밖 이름 대조·엉뚱한 커밋 의심)과 즉시/판단 불가 출발 나누기, 추적 두 번
 │   └── usercode.py          ④ 사용자 코드 단계 — DB 항목 만들기(취약점 1건 = 파일 1개)와 사용자 코드 ast 대조(실행·LLM 전송 없음)
 ├── tests/                   단위 테스트 (python -m unittest discover tests)
+├── backend/                 최소 서비스 API(FastAPI) — 실행 방법·GitHub App 설정은 backend/README.md
+│   ├── main.py              API·로그인(GitHub App)·소유자 검증·화면 내기
+│   ├── engine.py            CLI의 analyze·judge_code를 그대로 불러 결과를 화면용 JSON으로
+│   ├── github.py            로그인 토큰, 본인 저장소 목록·쓰기 권한 확인, tarball에서 의존성 파일·.py만 꺼내기
+│   ├── jobs.py              백그라운드 분석(받기 → 버전 대조 → 함수 분석 → 삭제)과 감시(다시 검사 → 새 즉시 조치만 메일)
+│   ├── db.py                서비스 DB(SQLite) — 판정·경로·줄 번호, 암호화한 토큰, 알림 신청
+│   ├── mailer.py            메일(SMTP, 없으면 backend/outbox/에 .eml 파일)
+│   ├── config.py            backend/.env 읽기(엔진 데이터 폴더 위치 포함)
+│   ├── reset.py             시연 준비: 저장소 하나의 분석 기록·알림 신청 지우기
+│   └── .env.example         설정 예시
+├── frontend/                화면(React + Vite) — 로그인 / 저장소 선택·분석 / 결과 / 알림 신청
+│   ├── src/pages/           화면 4개
+│   └── 디자인_프롬프트.md    Claude Design에 넣을 화면 설명
 ├── examples/demo_project/   시연용 가상 프로젝트 (설치하지 않고 읽기만 함)
 ├── examples/range_project/  시연용 — 범위로만 적힌 의존성의 판정
 ├── scripts/

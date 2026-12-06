@@ -1,0 +1,73 @@
+# 최소 서비스 실행 방법
+
+FastAPI(`backend/`) + React(`frontend/`). 분석은 CLI와 같은 코드(`onlywhatmatters/__main__.py`의 `analyze` → `judge_code`)를 그대로 불러 쓴다.
+
+## 1. GitHub App 만들기 (한 번만)
+
+OAuth App이 아니라 **GitHub App**이다. OAuth App에는 "비공개 저장소 읽기 전용" 권한이 없어서(`repo` 권한은 코드 쓰기까지 준다) 최소 권한을 지킬 수 없다.
+
+GitHub → 오른쪽 위 프로필 → Settings → Developer settings → GitHub Apps → **New GitHub App**
+
+| 칸 | 값 |
+|---|---|
+| GitHub App name | 아무 이름(전 세계에서 겹치지 않게, 예: `onlywhatmatters-내아이디`) |
+| Homepage URL | `http://localhost:8000` |
+| Callback URL | `http://localhost:8000/api/auth/callback` |
+| Expire user authorization tokens | 체크된 그대로(서버가 갱신 토큰으로 새로 받는다) |
+| Request user authorization (OAuth) during installation | 체크하지 않음 |
+| Webhook → Active | **체크 해제** |
+| Repository permissions | **Contents: Read-only**, Metadata: Read-only(자동). 나머지는 모두 No access |
+| Account permissions | 모두 No access |
+| Where can this GitHub App be installed? | Only on this account |
+
+만든 뒤 화면에서
+1. **Client ID**를 복사하고, **Generate a new client secret**으로 Client secret을 만들어 복사한다(다시 볼 수 없다). Private key는 필요 없다
+2. 왼쪽 **Install App** → 내 계정 옆 Install → 분석할 저장소를 고른다(공개·비공개 모두 가능)
+3. 앱 주소 `https://github.com/apps/<이름>`의 `<이름>` 부분을 적어 둔다
+
+## 2. `backend/.env`
+
+`backend/.env.example`을 `backend/.env`로 복사해 채운다(커밋되지 않는다).
+- `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_APP_SLUG`(위 `<이름>`)
+- `SECRET_KEY`: `py -c "import secrets;print(secrets.token_urlsafe(32))"`의 출력
+- `OWM_DATA_DIR`: OSV 덤프(`raw/`)와 DB 항목(`records/`)이 든 폴더. 비우면 저장소의 `data/`
+- 메일: `SMTP_*`를 비우면 보낼 메일을 `backend/outbox/*.eml` 파일로 저장한다
+- `WATCH_SECONDS`: 저장소 변경·새 취약점 확인 간격(초). 기본 600, 시연 때는 5(확인 1번에 GitHub 요청 2번)
+
+## 3. 실행
+
+```
+py -m pip install fastapi "uvicorn[standard]" cryptography python-dotenv requests packaging
+cd frontend && npm install && npm run build && cd ..
+py -m uvicorn backend.main:app --port 8000
+```
+
+브라우저에서 `http://localhost:8000`. 화면을 고치며 볼 때는 서버를 띄운 채 `cd frontend && npm run dev`(5173, `/api`는 8000으로 넘김).
+단 GitHub 로그인 뒤 돌아오는 주소는 `PUBLIC_URL`(8000)이다.
+
+시연 전에 리허설 기록을 지우려면 `py -m backend.reset 소유자/저장소` — 그 저장소의 분석 기록·알림 신청만 서비스 DB에서 지운다(GitHub 저장소·로그인 정보는 그대로).
+
+## 4. 배포 (Azure for Students)
+
+주소: `https://onlywhatmatters.eastasia.cloudapp.azure.com` (GitHub App의 Redirect URI에 `…/api/auth/callback`을 localhost와 함께 등록)
+
+- 서버: 리소스 그룹 `owm-rg`, VM `owm-vm`(eastasia, Standard_B2ats_v2 메모리 1GB, Ubuntu 24.04, 스왑 2GB).
+  학생 구독은 허용 지역이 5곳뿐이고 B1s는 한국 중부·홍콩 모두 용량 부족이라 이 크기를 썼다(둘 다 학생 무료 목록)
+- 구성: Caddy(자동 HTTPS) → uvicorn `127.0.0.1:8000`(systemd `owm`, 재부팅·종료 시 자동 시작). Python 3.14(uv), 코드는 `~/owm`
+- 올리는 법: 프로젝트 저장소가 공개라 푸시하지 않고 묶어서 복사한다
+  ```
+  tar -czf code.tgz backend/*.py onlywhatmatters frontend/dist      # 화면은 먼저 npm run build
+  scp code.tgz owm@onlywhatmatters.eastasia.cloudapp.azure.com:~/
+  ssh owm@… 'cd ~/owm && tar -xzf ~/code.tgz && sudo systemctl restart owm'
+  ```
+  데이터(`data/raw/PyPI_current.*`, `data/records/`)는 `~/owm/data/`에 같은 방식으로. 서버 `backend/.env`는 `PUBLIC_URL`만 배포 주소
+- 한계: 서버의 OSV 덤프·DB 항목은 자동으로 갱신되지 않는다(하루 갱신은 노트북에서만) — "새 취약점" 감지는 데이터를 다시 올려야 동작
+
+## 지키는 것 (CLAUDE.md 보안 요구사항)
+
+- 사용자 코드는 실행하지 않고(ast만) LLM에 보내지 않는다 — 서비스는 엔진의 판정 함수만 부르고 LLM을 부르지 않는다
+- 저장소는 tarball 하나를 메모리에서 열어 의존성 파일·`.py`(와 가상환경 표시 `pyvenv.cfg`)만 임시 폴더에 쓰고, 분석이 끝나면 바로 지운다
+- DB(`backend/service.db`)에는 판정·파일 경로·줄 번호·라이브러리 이름·공개 권고문 요약만. GitHub 토큰은 암호화해 저장
+- 분석·알림 신청 직전에 GitHub에서 그 저장소의 쓰기 권한을 다시 확인하고, 모든 조회는 로그인한 사용자 것만 돌려준다
+- 분석 오류는 종류만 남긴다(메시지에 소스 줄이 섞일 수 있음). 접속 로그의 `code`·`state`·`token` 값은 가린다
+- 알림: 이메일 소유 확인 링크를 눌러야 시작, 모든 메일에 해지 링크. 링크 토큰은 해시로 찾는다(확인 토큰은 해시만, 해지 토큰은 메일마다 다시 쓰려고 암호화해 둠)
