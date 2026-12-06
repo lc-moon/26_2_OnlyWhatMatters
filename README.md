@@ -87,6 +87,12 @@ python scripts/analyze_osv.py --peek 3       원본 JSON 확인
 python scripts/analyze_osv.py --keys         자유 필드 키 분포
 python scripts/analyze_osv.py --candidates   eval/candidates.csv 생성(이미 있으면 건너뜀) + diff 실수신 10건
 python scripts/analyze_osv.py --web-check    WEB 타입 커밋이 실제 수정 커밋인지 대조
+python scripts/analyze_osv.py --leftover     후보에 못 든 최근 2년 취약점의 링크 종류별 집계
+python scripts/analyze_osv.py --reach        최근 2년 취약점을 고친 코드까지의 거리(①~④)로 집계
+python scripts/analyze_osv.py --reach-pr     ② 한 다리 표본 20건을 GitHub API로 확인
+python scripts/analyze_osv.py --reach-nofix  ④ 고친 버전 없음을 PyPI 최신 버전과 비교
+python scripts/analyze_osv.py --reach-pypi   ③·④ 고치기 전·후 두 버전이 PyPI에 있는지 (릴리스 목록만, 소스는 안 받음)
+python scripts/analyze_osv.py --reach-new    최신 덤프를 날짜 붙인 파일로 따로 받아 10/08 이후 변화 비교
 python scripts/review_candidates.py [번호…]   정답 작성용 자료를 data/review/에 생성 (CSV는 읽기만 함)
 python scripts/find_callers.py 저장소 커밋 패키지폴더 이름…   이름이 쓰인 곳을 패키지 전체에서 검색
 python scripts/show_answers.py               채운 정답과 남은 번호

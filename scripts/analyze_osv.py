@@ -8,6 +8,9 @@ PyPI 취약점 중 그런 근거가 실제로 얼마나 붙어 있는지를 공�
     python scripts/analyze_osv.py --keys        ecosystem_specific / database_specific 키 분포
     python scripts/analyze_osv.py --candidates  eval/candidates.csv 생성 + diff 실수신 10건 확인
     python scripts/analyze_osv.py --web-check   WEB 타입 커밋이 실제 수정 커밋인지 대조 (D-003 근거)
+    python scripts/analyze_osv.py --leftover    후보에 못 든 최근 2년 취약점을 링크 종류별로 집계 (D-043)
+    python scripts/analyze_osv.py --reach       최근 2년 취약점을 고친 코드까지의 거리(①~④)로 집계
+    python scripts/analyze_osv.py --reach-pr | --reach-nofix | --reach-pypi | --reach-new   ②·④·③④ 두 버전·최신 덤프 확인 (네트워크)
 
 덤프 형식: https://google.github.io/osv.dev/data/
 스키마:    https://ossf.github.io/osv-schema/ (v1.9.1)
@@ -54,13 +57,16 @@ CALL_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\(")
 
 # ---------------------------------------------------------------- 내려받기
 
-def download():
-    """덤프를 data/raw/에 캐시한다. 이미 있으면 다시 받지 않는다."""
-    if ZIP_PATH.exists() and META_PATH.exists():
-        return json.loads(META_PATH.read_text(encoding="utf-8"))
+def download(zip_path=ZIP_PATH, meta_path=META_PATH):
+    """덤프를 data/raw/에 캐시한다. 이미 있으면 다시 받지 않는다.
+
+    기본 경로는 2026-10-08 스냅샷이다. 새 스냅샷은 다른 경로로 받아 기존 것을 덮어쓰지 않는다(--reach-new).
+    """
+    if zip_path.exists() and meta_path.exists():
+        return json.loads(meta_path.read_text(encoding="utf-8"))
 
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    part = ZIP_PATH.with_suffix(".part")
+    part = zip_path.with_suffix(".part")
     with requests.get(DUMP_URL, stream=True, timeout=60) as r:
         r.raise_for_status()
         total = int(r.headers.get("Content-Length", 0))
@@ -79,8 +85,8 @@ def download():
             "last_modified": r.headers.get("Last-Modified"),
             "bytes": done,
         }
-    part.replace(ZIP_PATH)
-    META_PATH.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    part.replace(zip_path)
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return meta
 
 
@@ -161,6 +167,8 @@ def extract(rec):
         "git_gh_commits": git_gh_commits,
         "other_gh_commits": other_gh_commits,
         "packages": packages,
+        # --leftover가 후보에 못 든 취약점의 링크 종류를 나눌 때 쓴다
+        "ref_urls": [x["url"] for x in rec.get("references", [])],
     }
 
 
@@ -192,12 +200,12 @@ class UnionFind:
         self.parent[self.find(a)] = self.find(b)
 
 
-def load(meta):
+def load(meta, zip_path=ZIP_PATH):
     """덤프를 읽어 (항목 통계, 고유 취약점 묶음 목록)을 돌려준다."""
     prefix = Counter()
     withdrawn = mal = 0
     entries = []
-    with zipfile.ZipFile(ZIP_PATH) as zf:
+    with zipfile.ZipFile(zip_path) as zf:
         for rec in iter_records(zf):
             prefix[rec["id"].split("-")[0]] += 1
             if "withdrawn" in rec:
@@ -437,6 +445,378 @@ def web_check(vulns, meta):
     print(f"\n최근 2년 묶음 중 CVE 연도가 모두 2023 이하  {pct(old, len(recent))}")
 
 
+# 후보에 못 든 취약점을 "고친 코드에 가장 가까운 링크 하나"로 나눈다. 위에서부터 처음 맞는 종류 하나.
+# 예: PR 링크와 NVD 링크가 함께 있으면 PR로 센다
+GH_PREFIX = r"https?://(?:www\.)?github\.com/[^/\s]+/[^/\s]+/"
+GH_PR_COMPARE_RE = re.compile(GH_PREFIX + r"(?:pull/\d+|compare/)")
+GH_RELEASE_RE = re.compile(GH_PREFIX + r"(?:releases|tags)\b")
+GH_ISSUE_RE = re.compile(GH_PREFIX + r"issues/\d+")
+# GitHub 밖 저장소: GitLab류 /-/commit/·/-/merge_requests/, Gitea·opendev류 /commit/<해시>, Gerrit 리뷰 /c/…/+/<번호>
+OTHER_FIX_RE = re.compile(r"/-/(?:commit/[0-9a-fA-F]{7,40}|merge_requests/\d+)|/commits?/[0-9a-fA-F]{7,40}|/c/.+/\+/\d+")
+
+LEFTOVER_KINDS = [
+    # (이름, 판정, 발표용 묶음)
+    ("GitHub 커밋 있음, 설명 200자 미만", lambda v, us: bool(v["gh_commits"]) or v["other_gh_commit"], "커밋 단서"),
+    ("GitHub PR·compare 링크", lambda v, us: any(GH_PR_COMPARE_RE.match(u) for u in us), "커밋 단서"),
+    ("GitHub 밖 저장소의 커밋·MR·리뷰", lambda v, us: any(
+        OTHER_FIX_RE.search(u) and "github.com" not in u.lower() for u in us), "커밋 단서"),
+    ("GitHub 릴리스·태그 링크만", lambda v, us: any(GH_RELEASE_RE.match(u) for u in us), None),
+    ("GitHub 이슈 링크만", lambda v, us: any(GH_ISSUE_RE.match(u) for u in us), None),
+    ("그 외(권고문·NVD·블로그·저장소 첫 화면 등)만", lambda v, us: True, None),
+]
+
+
+def has_fixed_version(v):
+    """OSV ECOSYSTEM 범위에 수정 버전(fixed)이 적혀 있는가. 두 버전 비교가 가능한 상한."""
+    return any("fixed" in ev for ranges in v["packages"].values() for r in ranges for ev in r.get("events", []))
+
+
+def leftover(vulns, meta):
+    """최근 2년 고유 취약점 중 분석 가능 후보(WEB 포함, D-003)에 못 든 것을 링크 종류별로 센다 (D-043)."""
+    recent, cutoff = split_recent(vulns, snapshot_time(meta))
+    rest = [v for v in recent if not with_web(v)]
+    rows = {name: [] for name, _, _ in LEFTOVER_KINDS}
+    for v in rest:
+        urls = [u for m in v["members"] for u in m["ref_urls"]]
+        for name, test, _ in LEFTOVER_KINDS:
+            if test(v, urls):
+                rows[name].append(v)
+                break
+
+    n_all, n_rest = len(recent), len(rest)
+    print(f"최근 2년({cutoff:%Y-%m-%d}~) 고유 취약점 {n_all:,} · 분석 가능 후보 {n_all - n_rest:,} "
+          f"· 후보 아님 {n_rest:,} ({n_rest / n_all * 100:.1f}%)")
+    print(f"  references가 하나도 없는 취약점 {sum(1 for v in rest if not any(m['ref_urls'] for m in v['members'])):,}")
+
+    L = 44
+    print("\n[보고서용] 후보 아님을 고친 코드에 가장 가까운 링크 하나로 나눔")
+    print(ljust("종류", L) + rjust("건수", 8) + rjust("후보아님 중", 12) + rjust("전체 중", 10)
+          + rjust("수정버전 있음", 15) + rjust("설명 200자+", 14))
+    for name, _, _ in LEFTOVER_KINDS:
+        vs = rows[name]
+        fx = sum(has_fixed_version(v) for v in vs)
+        dl = sum(len(v["details"].strip()) >= DETAILS_MIN for v in vs)
+        print(ljust(name, L) + f"{len(vs):>8,}" + f"{len(vs) / n_rest * 100:>11.1f}%" + f"{len(vs) / n_all * 100:>9.1f}%"
+              + rjust(pct(fx, len(vs)), 15) + rjust(pct(dl, len(vs)), 14))
+    fx_all = sum(has_fixed_version(v) for v in rest)
+    dl_all = sum(len(v["details"].strip()) >= DETAILS_MIN for v in rest)
+    print(ljust("합계", L) + f"{n_rest:>8,}" + f"{100:>11.1f}%" + f"{n_rest / n_all * 100:>9.1f}%"
+          + rjust(pct(fx_all, n_rest), 15) + rjust(pct(dl_all, n_rest), 14))
+
+    # 발표용: 같은 분류를 줄이는 방법 기준 세 묶음으로 합친다 (숫자가 보고서용과 어긋나지 않게)
+    groups = {"고친 커밋 단서 있음 (커밋 찾기)": [], "커밋 단서 없음, 수정 버전은 있음 (두 버전 비교)": [],
+              "둘 다 없음 (설명으로 추출, 등급은 올리기만)": []}
+    keys = list(groups)
+    for name, _, group in LEFTOVER_KINDS:
+        for v in rows[name]:
+            groups[keys[0] if group else keys[1] if has_fixed_version(v) else keys[2]].append(v)
+    print("\n[발표용] 세 묶음")
+    for k, vs in groups.items():
+        print(ljust(k, L + 8) + f"{len(vs):>8,}" + f"{len(vs) / n_rest * 100:>11.1f}%" + f"{len(vs) / n_all * 100:>9.1f}%")
+
+    # 점검: 분류 규칙이 놓친 GitHub 커밋 모양이 '그 외'에 숨어 있지 않은가
+    gh_commits_re = re.compile(GH_PREFIX + r"commits?/[0-9a-fA-F]{7,40}")
+    hidden = sum(1 for v in rows[LEFTOVER_KINDS[-1][0]]
+                 if any(gh_commits_re.match(u) for m in v["members"] for u in m["ref_urls"]))
+    print(f"\n점검: '그 외'에 GitHub 커밋 모양 링크가 있는 취약점 {hidden:,}")
+    print("종류별 예시 ID (정렬 앞 2건)")
+    for name, _, _ in LEFTOVER_KINDS:
+        # 덤프에 실제로 있는 항목 ID 중 GHSA → PYSEC 순으로 고른다 (BIT- 같은 별칭보다 찾아보기 쉽다)
+        ids = sorted(next((m["id"] for p in ("GHSA-", "PYSEC-") for m in v["members"] if m["id"].startswith(p)),
+                          v["members"][0]["id"]) for v in rows[name])[:2]
+        print(f"  {ljust(name, L)} {', '.join(ids)}")
+
+
+# ---------------------------------------------------------------- 고친 코드까지의 거리 (서비스 규칙 정하기용)
+
+# ① 바로 있음: OSV 기록 어디든 커밋 하나를 가리키는 것이 있다 (설명 길이는 보지 않는다)
+GH_COMMIT_ANY_RE = re.compile(r"github\.com/[^/\s]+/[^/\s]+/(?:commit|pull/\d+/commits)/[0-9a-fA-F]{7,40}")
+OTHER_COMMIT_RE = re.compile(r"/-/commit/[0-9a-fA-F]{7,40}|/commits?/[0-9a-fA-F]{7,40}")
+# ② 한 다리: 열어 보면 커밋이 나올 수 있는 것 (PR·compare, GitHub 밖 MR·Gerrit 리뷰)
+HOP_RE = re.compile(GH_PREFIX + r"(?:pull/\d+|compare/)|/-/merge_requests/\d+|/c/.+/\+/\d+")
+GH_PR_API_RE = re.compile(r"https?://(?:www\.)?github\.com/([^/\s]+)/([^/\s]+)/(pull|compare)/([^\s#?]+)")
+STAGES = ["① 바로 있음 (OSV 기록에 커밋)", "② 한 다리 (PR·compare·MR·리뷰)",
+          "③ 커밋 단서 없음, 고친 버전은 있음", "④ 고친 버전 없음"]
+N_PR_CHECK = 20
+
+
+def all_urls(v):
+    return [u for m in v["members"] for u in m["ref_urls"]]
+
+
+def direct_commit_kind(v):
+    """① 안의 세부: 커밋이 어디에 적혀 있나. 없으면 None."""
+    urls = all_urls(v)
+    if any(GH_COMMIT_ANY_RE.search(u) for u in urls):
+        return "GitHub 커밋 링크"
+    if v["gh_commits"]:
+        return "'고친 지점'(GIT 범위) 칸에만"
+    if any(OTHER_COMMIT_RE.search(u) and "github.com" not in u.lower() for u in urls):
+        return "GitHub 밖 저장소 커밋 링크"
+    return None
+
+
+def reach_stage(v):
+    if direct_commit_kind(v):
+        return 0
+    if any(HOP_RE.search(u) for u in all_urls(v)):
+        return 1
+    return 2 if has_fixed_version(v) else 3
+
+
+def print_reach(recent, title):
+    n = len(recent)
+    stages = Counter(reach_stage(v) for v in recent)
+    print(f"{title} — 고유 취약점 {n:,}")
+    for i, name in enumerate(STAGES):
+        print(f"  {ljust(name, 40)} {pct(stages[i], n)}")
+        if i == 0:
+            for k, c in Counter(direct_commit_kind(v) for v in recent if reach_stage(v) == 0).most_common():
+                print(f"    └ {ljust(k, 36)} {pct(c, n)}")
+    return stages
+
+
+def reach(vulns, meta):
+    snap = snapshot_time(meta)
+    recent, cutoff = split_recent(vulns, snap)
+    print_reach(recent, f"스냅샷 {snap:%Y-%m-%d} · 최근 2년({cutoff:%Y-%m-%d}~)")
+    nofix = [v for v in recent if reach_stage(v) == 3]
+    age = Counter()
+    for v in nofix:
+        d = (snap - v["published"]).days
+        age["7일 이내" if d <= 7 else "8~30일" if d <= 30 else "31~90일" if d <= 90
+            else "91일~1년" if d <= 365 else "1년 넘음"] += 1
+    print("\n④ 고친 버전 없음 — 등록 뒤 지난 기간")
+    for k in ("7일 이내", "8~30일", "31~90일", "91일~1년", "1년 넘음"):
+        print(f"  {ljust(k, 12)} {pct(age[k], len(nofix))}")
+    shape = Counter(range_shape(v) for v in nofix)
+    print("④ 범위 모양: " + " · ".join(f"{k} {c:,}" for k, c in shape.most_common()))
+
+
+def range_shape(v):
+    keys = [k for rs in v["packages"].values() for r in rs for ev in r.get("events", []) for k in ev]
+    return "last_affected(이 버전까지 취약)" if "last_affected" in keys else "introduced만(모든 버전 취약)" if keys else "범위 없음"
+
+
+def reach_pr(vulns, meta):
+    """② 한 다리: 표본 PR·compare를 GitHub API로 열어 실제로 고친 코드(병합된 .py 변경)가 나오는지 본다."""
+    recent, _ = split_recent(vulns, snapshot_time(meta))
+    hop = sorted((v for v in recent if reach_stage(v) == 1), key=lambda v: min(m["id"] for m in v["members"]))
+    gh = [v for v in hop if any(GH_PR_API_RE.match(u) for u in all_urls(v))]
+    print(f"② 한 다리 {len(hop):,}건 중 GitHub PR·compare 링크가 있는 것 {len(gh):,} (나머지는 GitHub 밖 MR·리뷰, 표본에서 뺌)")
+    sample = random.Random(SEED).sample(gh, min(N_PR_CHECK, len(gh)))
+    headers = github_headers()
+    result = Counter()
+    for v in sample:
+        vid = next((m["id"] for m in v["members"] if m["id"].startswith("GHSA-")), v["members"][0]["id"])
+        links = list(dict.fromkeys(u for u in all_urls(v) if GH_PR_API_RE.match(u)))[:3]   # 한 취약점에 PR 최대 3개
+        best, notes = "받기 실패", []
+        for u in links:
+            owner, repo, kind, rest = GH_PR_API_RE.match(u).groups()
+            if kind == "pull":
+                num = rest.split("/")[0]
+                r = requests.get(f"https://api.github.com/repos/{owner}/{repo}/pulls/{num}", headers=headers, timeout=30)
+                if r.status_code != 200:
+                    notes.append(f"pull/{num} {r.status_code}")
+                    continue
+                pr = r.json()
+                files = requests.get(f"https://api.github.com/repos/{owner}/{repo}/pulls/{num}/files?per_page=100",
+                                     headers=headers, timeout=30).json()
+                py = sum(f["filename"].endswith(".py") for f in files) if isinstance(files, list) else 0
+                merged = bool(pr.get("merged_at"))
+                notes.append(f"pull/{num} {'병합' if merged else pr.get('state')} 커밋 {pr.get('commits')} .py {py}")
+                state = ("병합됨 + .py 변경" if merged and py else "병합됨, .py 변경 없음" if merged
+                         else "병합 안 됨(열림·닫힘)")
+            else:
+                r = requests.get(f"https://api.github.com/repos/{owner}/{repo}/compare/{rest}", headers=headers, timeout=30)
+                if r.status_code != 200:
+                    notes.append(f"compare {r.status_code}")
+                    continue
+                py = sum(f["filename"].endswith(".py") for f in r.json().get("files", []))
+                notes.append(f"compare 커밋 {r.json().get('total_commits')} .py {py}")
+                state = "병합됨 + .py 변경" if py else "병합됨, .py 변경 없음"
+            order = ["받기 실패", "병합 안 됨(열림·닫힘)", "병합됨, .py 변경 없음", "병합됨 + .py 변경"]
+            best = max(best, state, key=order.index)
+        result[best] += 1
+        print(f"  {vid:<22} {best:<20} {' | '.join(notes)}")
+    print(f"\n표본 {len(sample)}건 결과")
+    for k in ("병합됨 + .py 변경", "병합됨, .py 변경 없음", "병합 안 됨(열림·닫힘)", "받기 실패"):
+        print(f"  {ljust(k, 24)} {pct(result[k], len(sample))}")
+    print(f"  API 잔여 한도 {r.headers.get('X-RateLimit-Remaining')}")
+
+
+def parse_ver(x):
+    """OSV 범위의 버전 글자 → Version. Bitnami 등은 '2.6.0-NA'·'2.6.0-cu124'처럼 꼬리를 붙인다 → 앞의 숫자 버전만 쓴다.
+    날짜형('2024-09-25') 등 해석할 수 없으면 None."""
+    from packaging.version import InvalidVersion, Version
+    for cand in (x, (re.match(r"\d+(?:\.\d+)+", x) or [""])[0]):
+        try:
+            return Version(cand)
+        except InvalidVersion:
+            pass
+    return None
+
+
+def pypi_releases(name):
+    """PyPI 공개 릴리스 → (이름, {Version: {"time": 처음 올라온 시각, "sdist": 소스 묶음 있음}}). 소스는 받지 않는다.
+    철회(yanked) 파일만 있는 릴리스는 뺀다. 패키지가 없으면 (이름, None)."""
+    from packaging.version import InvalidVersion, Version
+    r = requests.get(f"https://pypi.org/pypi/{name}/json", timeout=60)
+    if r.status_code != 200:
+        return name, None
+    out = {}
+    for ver, files in r.json().get("releases", {}).items():
+        files = [f for f in files if not f.get("yanked")]
+        if not files:
+            continue
+        try:
+            out[Version(ver)] = {"time": min(parse_time(f["upload_time_iso_8601"]) for f in files),
+                                 "sdist": any(f.get("packagetype") == "sdist" for f in files)}
+        except InvalidVersion:
+            pass
+    return name, out
+
+
+def fetch_releases(pkgs):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(4) as ex:   # PyPI에 부담을 주지 않게 동시 4개만
+        return dict(ex.map(pypi_releases, sorted(pkgs)))
+
+
+def nofix_state(v, rel):
+    """④ 한 건: PyPI에 '이 버전까지 취약'보다 새 버전이 나왔는가. (상태, 마지막 취약 버전, 그 다음 새 버전)"""
+    state = None
+    for name, ranges in v["packages"].items():
+        lasts = [ev["last_affected"] for r in ranges for ev in r.get("events", []) if "last_affected" in ev]
+        parsed = [p for p in map(parse_ver, lasts) if p]
+        if rel.get(name) is None:
+            s = ("PyPI에 패키지 없음(조회 실패)", None, None)
+        elif not lasts:
+            s = ("범위가 '모든 버전 취약'이라 비교 불가", None, None)
+        elif not parsed:
+            s = ("범위 버전 해석 실패 (날짜형 등)", None, None)
+        else:
+            last = max(parsed)
+            newer = sorted(ver for ver in rel[name] if ver > last and not ver.is_prerelease)
+            if not newer:
+                s = ("새 버전 없음 (고친 릴리스가 아직 없음)", last, None)
+            # 등록 전/뒤는 '새 버전 중 가장 먼저 올라온 것' 기준(옛 가지 백포트가 늦게 올라오는 경우가 있다). 짝은 바로 다음 버전
+            elif min(rel[name][ver]["time"] for ver in newer) > v["published"]:
+                s = ("등록 뒤 새 버전 나옴 (고쳤는지 모름, OSV 미갱신 후보)", last, newer[0])
+            else:
+                s = ("등록 전에 이미 새 버전 있음 (기록상 새 버전은 취약 범위 밖)", last, newer[0])
+        state = state or (name,) + s   # 패키지가 여럿이면 첫 패키지 기준 (④ 대부분은 패키지 하나)
+    return state
+
+
+def reach_nofix(vulns, meta):
+    """④ 고친 버전 없음: PyPI에 '이 버전까지 취약'보다 새 버전이 나왔는지 본다. 소스는 받지 않는다."""
+    recent, _ = split_recent(vulns, snapshot_time(meta))
+    nofix = [v for v in recent if reach_stage(v) == 3]
+    pkgs = {p for v in nofix for p in v["packages"]}
+    print(f"④ 고친 버전 없음 {len(nofix):,}건 · 패키지 {len(pkgs):,}개 PyPI 조회 (동시 4개)")
+    rel = fetch_releases(pkgs)
+    result, examples = Counter(), {}
+    for v in nofix:
+        state = nofix_state(v, rel)[1]
+        result[state] += 1
+        examples.setdefault(state, vuln_id(v))
+    for k, c in result.most_common():
+        print(f"  {ljust(k, 56)} {pct(c, len(nofix))}  예: {examples[k]}")
+    print(f"  (참고) 패키지가 둘 이상인 취약점 {sum(len(v['packages']) > 1 for v in nofix):,}")
+
+
+def vuln_id(v):
+    return next((m["id"] for m in v["members"] if m["id"].startswith("GHSA-")), v["members"][0]["id"])
+
+
+PAIR_ORDER = ["PyPI에 패키지 없음", "버전 해석 실패", "고친 버전이 PyPI에 없음", "고치기 전 릴리스가 PyPI에 없음",
+              "두 버전 있음 (한쪽 이상 wheel만)", "두 버전 있음 (둘 다 sdist)"]
+
+
+def pair_state(rel, before_max, after):
+    """'after 바로 앞 릴리스(before_max 이하)'와 after가 PyPI에 있는가."""
+    if rel is None:
+        return PAIR_ORDER[0]
+    if after is None:
+        return PAIR_ORDER[1]
+    if after not in rel:
+        return PAIR_ORDER[2]
+    before = [ver for ver in rel if ver < after and (before_max is None or ver <= before_max)]
+    if not before:
+        return PAIR_ORDER[3]
+    b = max(before)
+    return PAIR_ORDER[5] if rel[b]["sdist"] and rel[after]["sdist"] else PAIR_ORDER[4]
+
+
+def reach_pypi(vulns, meta):
+    """③(고친 버전 있음)과 ④ 중 새 버전이 나온 것: 고치기 전·후 두 버전이 PyPI에 실제로 올라와 있는가.
+    두 버전 소스 비교를 서비스에 넣을 때의 실제 적용 범위. 소스는 받지 않고 릴리스 목록만 본다."""
+    recent, _ = split_recent(vulns, snapshot_time(meta))
+    s3 = [v for v in recent if reach_stage(v) == 2]
+    s4 = [v for v in recent if reach_stage(v) == 3]
+    pkgs = {p for v in s3 + s4 for p in v["packages"]}
+    print(f"③ {len(s3):,}건 + ④ {len(s4):,}건 · 패키지 {len(pkgs):,}개 PyPI 조회 (동시 4개)")
+    rel = fetch_releases(pkgs)
+
+    res3, ex3 = Counter(), {}
+    for v in s3:
+        best = PAIR_ORDER[0]
+        for name, ranges in v["packages"].items():
+            for r in ranges:
+                for ev in r.get("events", []):
+                    if "fixed" in ev:   # 고친 버전마다 '바로 앞 릴리스 → 고친 버전' 한 쌍. 하나라도 되면 된다
+                        st = pair_state(rel.get(name), None, parse_ver(ev["fixed"]))
+                        best = max(best, st, key=PAIR_ORDER.index)
+        res3[best] += 1
+        ex3.setdefault(best, vuln_id(v))
+    print(f"\n③ 커밋 단서 없음, 고친 버전 있음 {len(s3):,}건 — '고친 버전'과 '그 바로 앞 릴리스'")
+    for k in reversed(PAIR_ORDER):
+        print(f"  {ljust(k, 36)} {pct(res3[k], len(s3))}  예: {ex3.get(k, '-')}")
+
+    res4, ex4, n4 = Counter(), {}, 0
+    for v in s4:
+        name, state, last, nxt = nofix_state(v, rel)
+        if nxt is None:
+            continue
+        n4 += 1
+        st = pair_state(rel.get(name), last, nxt)
+        res4[("등록 전" if "등록 전" in state else "등록 뒤", st)] += 1
+        ex4.setdefault(st, vuln_id(v))
+    print(f"\n④ 중 새 버전이 나온 {n4:,}건 — '마지막 취약 버전(이하 최신 릴리스)'과 '그 다음 새 버전'")
+    for k in reversed(PAIR_ORDER):
+        tot = sum(c for (_, st), c in res4.items() if st == k)
+        detail = " · ".join(f"{s} {c}" for (s, st), c in sorted(res4.items()) if st == k)
+        print(f"  {ljust(k, 36)} {pct(tot, n4)}  ({detail})  예: {ex4.get(k, '-')}")
+
+
+def reach_new(vulns, meta):
+    """10/08 최근 2년 취약점이 최신 덤프에서는 어느 단계인가. 새 덤프는 날짜를 붙인 다른 파일로 받는다."""
+    today = dt.datetime.now(KST).strftime("%Y%m%d")
+    new_zip, new_meta = RAW_DIR / f"PyPI_all_{today}.zip", RAW_DIR / f"PyPI_all_{today}.meta.json"
+    meta2 = download(new_zip, new_meta)
+    snap2 = snapshot_time(meta2)
+    print(f"새 스냅샷 {snap2:%Y-%m-%d %H:%M} KST ({new_zip.name})")
+    _, vulns2 = load(meta2, new_zip)
+    by_id = {i: v for v in vulns2 for i in v["ids"]}
+
+    recent, _ = split_recent(vulns, snapshot_time(meta))
+    moves = Counter()
+    for v in recent:
+        v2 = next((by_id[i] for i in v["ids"] if i in by_id), None)
+        moves[(reach_stage(v), reach_stage(v2) if v2 else None)] += 1
+    print(f"\n10/08 최근 2년 {len(recent):,}건이 새 스냅샷에서 어느 단계인가 (행: 10/08, 열: 새 스냅샷)")
+    heads = ["①", "②", "③", "④", "빠짐"]
+    print(ljust("", 10) + "".join(rjust(h, 8) for h in heads))
+    for i in range(4):
+        row = [moves[(i, j)] for j in range(4)] + [moves[(i, None)]]
+        print(ljust(STAGES[i][:1], 10) + "".join(f"{c:>8,}" for c in row))
+    print("  (빠짐: 새 덤프에서 철회됐거나 악성으로 바뀌어 분석 대상에서 빠진 것)")
+    recent2, cutoff2 = split_recent(vulns2, snap2)
+    print()
+    print_reach(recent2, f"(참고) 새 스냅샷 기준 최근 2년({cutoff2:%Y-%m-%d}~)")
+
+
 def peek(n):
     """본 집계 전에 원본 JSON을 몇 개 그대로 본다. PYSEC·GHSA·MAL에서 하나씩."""
     with zipfile.ZipFile(ZIP_PATH) as zf:
@@ -588,6 +968,12 @@ def main():
     ap.add_argument("--keys", action="store_true", help="자유 필드 키 분포")
     ap.add_argument("--candidates", action="store_true", help="eval/candidates.csv 생성 + diff 확인")
     ap.add_argument("--web-check", action="store_true", help="WEB 타입 커밋이 수정 커밋인지 대조")
+    ap.add_argument("--leftover", action="store_true", help="후보에 못 든 최근 2년 취약점의 링크 종류별 집계")
+    ap.add_argument("--reach", action="store_true", help="최근 2년 취약점을 고친 코드까지의 거리(①~④)로 집계")
+    ap.add_argument("--reach-pr", action="store_true", help="② 표본 PR·compare를 GitHub API로 확인 (네트워크)")
+    ap.add_argument("--reach-nofix", action="store_true", help="④를 PyPI 최신 버전과 비교 (네트워크)")
+    ap.add_argument("--reach-pypi", action="store_true", help="③·④ 고치기 전·후 두 버전이 PyPI에 있는지 (네트워크)")
+    ap.add_argument("--reach-new", action="store_true", help="최신 덤프를 따로 받아 10/08 이후 단계 변화 비교 (네트워크)")
     args = ap.parse_args()
 
     meta = download()
@@ -599,6 +985,18 @@ def main():
         stats, vulns = load(meta)
         if args.web_check:
             web_check(vulns, meta)
+        elif args.leftover:
+            leftover(vulns, meta)
+        elif args.reach:
+            reach(vulns, meta)
+        elif args.reach_pr:
+            reach_pr(vulns, meta)
+        elif args.reach_nofix:
+            reach_nofix(vulns, meta)
+        elif args.reach_pypi:
+            reach_pypi(vulns, meta)
+        elif args.reach_new:
+            reach_new(vulns, meta)
         elif args.candidates:
             rows = [candidate_row(v) for v in pick_candidates(vulns, meta)]
             write_candidates(rows)
