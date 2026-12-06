@@ -14,8 +14,10 @@ from pathlib import Path
 from .deps import normalize
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ZIP = ROOT / "data" / "raw" / "PyPI_all.zip"
+DEFAULT_ZIP = ROOT / "data" / "raw" / "PyPI_all.zip"            # 10/08 기준 스냅샷(현황 수치의 근거, 덮어쓰지 않음)
 DEFAULT_META = ROOT / "data" / "raw" / "PyPI_all.meta.json"
+CURRENT_ZIP = ROOT / "data" / "raw" / "PyPI_current.zip"        # 하루 갱신(scripts/daily_update.py)이 받은 최신 덤프
+CURRENT_META = ROOT / "data" / "raw" / "PyPI_current.meta.json"
 
 
 @dataclass
@@ -25,8 +27,12 @@ class OsvDB:
     snapshot: str = "알 수 없음"
 
 
-def load(zip_path=DEFAULT_ZIP, meta_path=DEFAULT_META, only=None):
-    """덤프를 읽는다. only(이름 집합)를 주면 그 패키지 항목만 남겨 메모리를 아낀다."""
+def load(zip_path=None, meta_path=None, only=None):
+    """덤프를 읽는다. only(이름 집합)를 주면 그 패키지 항목만 남겨 메모리를 아낀다.
+    경로를 안 주면 하루 갱신이 받은 최신 덤프를, 없으면 기준 스냅샷을 쓴다."""
+    if zip_path is None:
+        zip_path, meta_path = (CURRENT_ZIP, CURRENT_META) if CURRENT_ZIP.exists() else (DEFAULT_ZIP, DEFAULT_META)
+    meta_path = meta_path or DEFAULT_META
     if not Path(zip_path).exists():
         raise FileNotFoundError(f"OSV 덤프가 없습니다: {zip_path}\n먼저 `python scripts/analyze_osv.py --peek 1`로 내려받으세요.")
     db = OsvDB()

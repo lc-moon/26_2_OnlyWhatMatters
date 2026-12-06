@@ -1,0 +1,57 @@
+# 하루 갱신(D-035) — OSV에서 바뀐 취약점의 DB 항목을 만든다. scripts/daily_update.py
+# 자동 예약은 LLM 비용 때문에 꺼 두었다. 켜려면 아래 schedule 주석을 푼다(수동 실행은 Actions 탭에서).
+# 비밀값: 저장소 Settings → Secrets에 ANTHROPIC_API_KEY. GITHUB_TOKEN은 Actions가 준다(공개 저장소 읽기).
+# 상태와 DB 항목은 Actions가 매번 빈 컴퓨터라 결과 전용 브랜치 daily-db에 저장해 이어 쓴다.
+name: daily-update
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "run(갱신) 또는 collect(Batch 결과 받기)"
+        default: run
+  # schedule:
+  #   - cron: "17 15 * * *"          # run — 매일 00:17 KST(정각은 붐벼 피함)
+  #   - cron: "7,22,37,52 * * * *"   # collect — 15분마다 Batch 결과 확인
+
+concurrency:
+  group: daily-update
+  queue: max                        # 기본값은 대기 중인 실행을 새 실행으로 바꿔 00시 갱신이 취소될 수 있다(D-035)
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      OWM_EXTERNAL: ${{ github.workspace }}/.owm
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install packaging requests anthropic
+      - name: 지난 상태 가져오기
+        run: |
+          if git fetch origin daily-db; then
+            git checkout origin/daily-db -- data/records .owm/work/llm || true
+          fi
+      - name: 갱신
+        run: |
+          CMD="${{ inputs.command }}"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ github.event.schedule }}" = "17 15 * * *" ]; then CMD=run; else CMD=collect; fi
+          fi
+          python scripts/daily_update.py "$CMD"
+      - name: 상태 저장(daily-db 브랜치)
+        run: |
+          git config user.name "daily-update"
+          git config user.email "actions@users.noreply.github.com"
+          git add -f data/records .owm/work/llm
+          git commit -m "chore: 하루 갱신 결과" || exit 0
+          git push -f origin HEAD:daily-db

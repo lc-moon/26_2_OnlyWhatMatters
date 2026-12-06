@@ -43,10 +43,10 @@ COMMIT_KEY = re.compile(r"github\.com/([^/]+)/([^/]+)/commit/([0-9a-f]{7,40})")
 
 # ── OSV 권고문: 별칭 묶음과 커밋 → 취약점 묶음 ─────────────────────
 
-def osv_groups():
-    """덤프 → (항목 ID·별칭 → 묶음 대표, 묶음 → 항목들, 커밋 열쇠 → 묶음들)."""
+def osv_groups(zip_path=None):
+    """덤프 → (항목 ID·별칭 → 묶음 대표, 묶음 → 항목들, 커밋 열쇠 → 묶음들). zip_path: 다른 스냅샷(하루 갱신)."""
     entries = {}
-    with zipfile.ZipFile(RAW / "osv" / "PyPI_all.zip") as zf:
+    with zipfile.ZipFile(zip_path or RAW / "osv" / "PyPI_all.zip") as zf:
         for n in zf.namelist():
             e = json.loads(zf.read(n))
             if not e.get("withdrawn"):

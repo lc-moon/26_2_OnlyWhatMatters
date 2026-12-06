@@ -41,6 +41,10 @@ EST_PER_CALL = 1.0                # 호출 전 여유분(달러). 실측 뒤 고
 CUTOFF = "2026-06"                # 모델 학습 시점 — 그 뒤 공개된 권고문은 답을 외웠을 수 없다
 DEV = ("ours", "ghsa_a", "patcheval")
 FINAL = ("ghsa_b", "newcve_b")    # 최종 채점용(본시험 몫) — 정답이 없는 newcve_b도 공개 이름 확인(시험 B)을 위해 부른다
+NO_TRUTH = FINAL + ("daily",)     # 정답 없이도 부르는 자료(daily = 하루 갱신이 모은 새 취약점)
+# LLM에 물을 시작점이 이보다 많은 커밋(릴리스 묶음 등)은 부르지 않는다 — 답이 출력 한도를 넘어 잘리고 돈만 든다.
+# 그 커밋은 DB 항목을 만들 때 전부 판단 불가 출발 + 정보 부족 표시(make_records). 지금까지 정상 커밋 최대 86개, 넘은 것은 1,108개 하나
+LLM_SEED_CAP = 200
 lock = threading.Lock()
 
 
@@ -99,7 +103,7 @@ def cases(names, only=None):
                 continue
             if f"{ds}/{d['id']}" in skip:              # 최종용과 같은 취약점·같은 커밋 → 다듬기에서 뺀다
                 continue
-            if not d.get("truth") and ds not in FINAL:   # 정답이 소스에 안 맞은 사례는 채점할 수 없다(최종용은 시험 B에 쓰므로 부른다)
+            if not d.get("truth") and ds not in NO_TRUTH:   # 정답이 소스에 안 맞은 사례는 채점할 수 없다(최종용·하루 갱신은 부른다)
                 continue
             if not d.get("advisory"):                    # 철회된 권고문(중복 등) — 실제 서비스도 다루지 않는다
                 continue
@@ -116,7 +120,7 @@ def run_one(rnd, ds, cid):
     d, _ = load(ds, cid)
     out = []
     for c in d["commits"]:
-        if len(llm_seeds(c)) < 2:
+        if not 2 <= len(llm_seeds(c)) <= LLM_SEED_CAP:
             continue
         path = OUT / "runs" / rnd / ds / f"{re.sub(r'[^\w.-]', '_', cid)}__{c['sha'][:7]}.json"
         if path.exists():
@@ -168,7 +172,7 @@ def batch(rnd, names):
     for ds, cid in cases(names, None):
         d, _ = load(ds, cid)
         for c in d["commits"]:
-            if len(llm_seeds(c)) < 2 or answer_file(rnd, ds, cid, c["sha"]).exists():
+            if not 2 <= len(llm_seeds(c)) <= LLM_SEED_CAP or answer_file(rnd, ds, cid, c["sha"]).exists():
                 continue
             mat = mat_of(d, c)
             key = llm.material_key(mat)[:60]
