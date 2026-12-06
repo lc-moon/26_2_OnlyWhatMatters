@@ -433,6 +433,7 @@ class Result:
     grade: str
     hits: list = field(default_factory=list)
     floors: list = field(default_factory=list)   # 여유 있음을 막은 사유
+    condition: str = ""                          # 취약 조건 한 문장(LLM이 공개 권고문·커밋으로 쓴 것, 설명문용)
 
 
 class Analyzer:

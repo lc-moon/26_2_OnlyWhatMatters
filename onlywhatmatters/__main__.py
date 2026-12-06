@@ -106,7 +106,11 @@ def judge_code(root, vulnerable, dependencies, records_dir=usercode.RECORDS_DIR)
                                                floors=[f"분석 오류({type(ex).__name__})"]))
         # 같은 취약점의 항목이 여럿이면(수정 커밋이 여럿) 가장 급한 쪽
         order = {usercode.NOW: 0, usercode.UNSURE: 1, usercode.SAFE: 2}
-        out[(d.name, rep["id"])] = min(results, key=lambda r: order[r.grade])
+        best = min(range(len(results)), key=lambda i: order[results[i].grade])
+        out[(d.name, rep["id"])] = results[best]
+        # 설명문: 판정은 코드가 내고, 문장은 미리 만들 때 LLM이 공개 자료로 쓴 '취약 조건'을 그대로 붙인다
+        results[best].condition = entries[best].get("condition") or next(
+            (e["condition"] for e in entries if e.get("condition")), "")
     return out
 
 
@@ -115,6 +119,8 @@ def code_lines(r):
     if not r.hits and len(r.floors) == 1:
         return [f"      → {r.grade} — {r.floors[0]}"]
     lines = [f"      → {r.grade}"]
+    if r.condition and r.grade != usercode.SAFE:
+        lines.append(f"        위험한 조건: {r.condition}")
     for h in r.hits[:SHOW_HITS]:
         where = f"{h.path}:{h.line}" if h.path else "(설정)"
         lines.append(f"        {where}  {h.reason}" + ("" if h.grade == r.grade else f"  [{h.grade}]"))
