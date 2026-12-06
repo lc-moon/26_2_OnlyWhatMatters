@@ -603,6 +603,47 @@ class MockRound3Regressions(unittest.TestCase):
         self.assertEqual({"pkg.m.Cat"}, patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", patch))
 
 
+class SeedReasons(unittest.TestCase):
+    """시작점마다 잡힌 이유(LLM 단계, D-034) — 몸통이 안 바뀐 간접 시작점을 가려낸다. 돌려주는 시작점은 그대로여야 한다."""
+
+    def reasons(self, old, new, patch=None):
+        from onlywhatmatters.entrypoints import diff_patch
+        oi, ni = Index({**BASE, "pkg/m.py": old}), Index({**BASE, "pkg/m.py": new})
+        patch = patch or diff_patch(old, new)
+        why = {}
+        seeds = patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", patch, why=why)
+        self.assertEqual(seeds, patch_seeds(oi, ni, "pkg/m.py", "pkg/m.py", patch))   # why를 넘겨도 결과는 같다
+        self.assertEqual(set(why), seeds)
+        return why
+
+    def test_direct(self):
+        self.assertEqual({"pkg.m.a": "직접"}, self.reasons("def a():\n    return 1\n", "def a():\n    return 2\n"))
+
+    def test_rebound_name_readers(self):
+        old = "from json import loads\n\n\ndef a(s):\n    return loads(s)\n"
+        new = "from safejson import loads\n\n\ndef a(s):\n    return loads(s)\n"
+        self.assertEqual({"pkg.m.a": "이름 다시 묶임"}, self.reasons(old, new))
+
+    def test_override_parent_and_class(self):
+        base = ("class Index:\n    def _wrap(self, x):\n        return x\n\n    def join(self, o):\n        return self._wrap(o)\n\n\n"
+                "class Cat(Index):\n    def other(self):\n        return 1\n")
+        new = base + "\n    def _wrap(self, x):\n        return list(x)\n"
+        why = self.reasons(base, new, "@@ -11,0 +12,3 @@\n+\n+    def _wrap(self, x):\n+        return list(x)\n")
+        self.assertEqual("덮어쓴 부모", why["pkg.m.Index._wrap"])
+        self.assertEqual("새 메서드", why["pkg.m.Cat"])
+
+    def test_new_field(self):
+        old = "class Params:\n    a: int = 1\n"
+        new = "class Params:\n    a: int = 1\n    verify: bool = True\n"
+        self.assertEqual({"pkg.m.Params": "새 필드"}, self.reasons(old, new, "@@ -2,0 +3,1 @@\n+    verify: bool = True\n"))
+
+    def test_direct_wins_over_indirect(self):
+        # 같은 함수가 import 변경(간접)으로도, 자기 줄 변경(직접)으로도 잡히면 직접
+        old = "from json import loads\n\n\ndef a(s):\n    return loads(s)\n"
+        new = "from safejson import loads\n\n\ndef a(s):\n    return loads(s.strip())\n"
+        self.assertEqual({"pkg.m.a": "직접"}, self.reasons(old, new))
+
+
 
 class PlainSubmoduleImport(unittest.TestCase):
     def test_import_dotted_without_alias_runs_submodule(self):

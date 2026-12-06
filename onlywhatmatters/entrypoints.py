@@ -343,13 +343,28 @@ def changed_lines(patch):
     return old, new
 
 
-def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True):
+def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True, why=None, reasons=None):
     """수정 diff → 시작점(고치기 전 소스의 정의).
     - 지우거나 바꾼 줄: 그 줄을 품은 고치기 전 정의
     - 줄만 추가된 곳: 앞뒤 줄이 **같은 정의 안**일 때만 그 정의. 함수 사이에 새 함수를 넣은 수정에서 앞 함수를 시작점으로
       잡던 과잉을 막는다(MoreFixes 대조: 우리만 잡은 함수 64개 중 44개, 외부 정답 검증 3단계)
     - 고친 후 쪽: 추가·변경 줄을 품은 고친 후 정의 중 고치기 전에도 같은 이름이 있는 것. 함수 끝에 줄을 덧붙이거나
-      데코레이터를 붙인 수정은 여기서 잡히므로 위 규칙으로 놓치지 않는다"""
+      데코레이터를 붙인 수정은 여기서 잡히므로 위 규칙으로 놓치지 않는다
+    why: dict를 넘기면 시작점마다 잡힌 이유를 채운다(돌려주는 시작점은 그대로). LLM 단계가 쓴다(D-034) —
+      "직접"(그 정의의 줄이 바뀜)이 아닌 시작점은 몸통이 안 바뀌어 LLM이 '무관'으로 보기 쉬우므로 답과 상관없이 즉시 조치에서 출발시킨다.
+      이유: 직접 / 새 필드·새 메서드(기존 클래스에 필드·메서드가 더해짐 — 클래스 몸통은 바뀜) /
+      덮어쓴 부모(새 메서드가 덮어쓴 부모 메서드 — 몸통 그대로) / 이름 다시 묶임(import·같은 이름 정의가 바뀌어 읽는 이름의 대상이 바뀜 — 몸통 그대로)
+      한 시작점이 여러 이유로 잡히면 "직접"이 이긴다
+    reasons: dict를 넘기면 시작점마다 잡힌 이유를 **모두** 모은다(set). why는 이긴 이유 하나뿐이라, "직접"이면서
+      "이름 다시 묶임"인 시작점을 가려내려면 이것을 봐야 한다(형식만 판정, format_only)"""
+    def tag(names, reason):
+        if reasons is not None:
+            for q in names:
+                reasons.setdefault(q, set()).add(reason)
+        if why is not None:
+            for q in names:
+                if why.get(q) != "직접":
+                    why[q] = reason
     deleted, new_lines, pairs = set(), set(), []
     o = n = None
     for ln in patch.splitlines():
@@ -375,7 +390,9 @@ def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True):
                 n += 1
     seeds = set()
     if old_side:                                 # 새로 추가된 파일은 고치기 전 쪽이 없다(고친 후 쪽 규칙만)
-        seeds |= old_idx.defs_at(old_path, deleted)
+        got = old_idx.defs_at(old_path, deleted)
+        seeds |= got
+        tag(got, "직접")
         # 앞뒤 줄이 빈 줄·주석이면 가장 가까운 코드 줄을 본다 — defs_at은 빈 줄·주석을 거르므로, 주석 바로 아래에 끼운
         # 줄이 어느 정의에도 속하지 않게 되던 퇴보를 막는다(모의고사 3회차: ansible VaultEditor.create_file·edit_file 놓침)
         blank = old_idx.blank_lines.get(old_path, set())
@@ -384,11 +401,16 @@ def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True):
                 a -= 1
             while b in blank:
                 b += 1
-            seeds |= old_idx.defs_at(old_path, {max(a, 1)}) & old_idx.defs_at(old_path, {b})
+            got = old_idx.defs_at(old_path, {max(a, 1)}) & old_idx.defs_at(old_path, {b})
+            seeds |= got
+            tag(got, "직접")
     if new_idx is not None:
-        for q in new_idx.defs_at(new_path, new_lines):
+        # 이름 순으로 돈다 — 한 클래스에 새 필드와 새 메서드가 함께 붙으면 이유(why)는 나중 것이 남는데, 집합 순서는 실행마다 달라
+        # 같은 커밋의 LLM 재료가 달라졌다(12/6, django GHSA-r3xc FileInput: 새 필드 ↔ 새 메서드)
+        for q in sorted(new_idx.defs_at(new_path, new_lines)):
             if q in old_idx.defs:
                 seeds.add(q)
+                tag({q}, "직접")
                 continue
             d = new_idx.defs.get(q)
             if d and d.kind == "variable" and d.parent and d.parent in old_idx.defs and old_idx.defs[d.parent].kind == "class":
@@ -396,6 +418,7 @@ def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True):
                 # 클래스의 동작(객체 생성·검증)이 바뀐다 → 그 클래스를 시작점으로(모의고사 2회차 판정 중 발견: bigflow).
                 # 새 함수·메서드는 넣지 않는다 — 고치기 전 코드가 부르지 않으므로 앞 정의를 잘못 잡던 과잉이 되살아난다
                 seeds.add(d.parent)
+                tag({d.parent}, "새 필드")
             elif d and d.kind == "method" and d.parent in old_idx.defs and old_idx.defs[d.parent].kind == "class":
                 # 기존 클래스에 부모 메서드를 덮어쓰는 새 메서드를 더한 수정 — 부모 메서드를 부르는 곳이 이 클래스 객체에서는
                 # 새 메서드를 실행한다(모의고사 2회차 판정 중 발견: pandas#51 CategoricalIndex._wrap_joined_index ← Index.join).
@@ -408,6 +431,8 @@ def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True):
                 parents = [f"{c}.{name}" for c in _ancestors(old_idx, d.parent) if f"{c}.{name}" in old_idx.defs]
                 if parents or (name.startswith("__") and name.endswith("__")) or name in old_idx.attr_names():
                     seeds |= set(parents) | {d.parent}
+                    tag(set(parents), "덮어쓴 부모")
+                    tag({d.parent}, "새 메서드")
     # 모듈 수준 이름이 다른 것을 가리키게 바뀐 수정 — import 줄을 지우거나 바꿈, 또는 고치기 전 import·내장 이름과 같은
     # 이름의 함수·클래스를 새로 정의(본시험 진짜 누락: 가져다 쓰던 escape import를 지우고 같은 이름 함수를 직접 만듦).
     # 그 이름을 쓰는 정의의 코드는 한 글자도 안 바뀌었는데 실행되는 것이 바뀐다 → 같은 파일에서 그 이름을 읽는 정의를 시작점으로
@@ -419,8 +444,26 @@ def patch_seeds(old_idx, new_idx, old_path, new_path, patch, old_side=True):
         nb = _module_bindings(new_idx.trees[mn][1], mn, new_idx.trees[mn][2])
         rebound = {k for k in ob.keys() | nb.keys() if ob.get(k) != nb.get(k)}
         if rebound:
-            seeds |= _name_readers(old_idx, old_path, rebound)
+            got = _name_readers(old_idx, old_path, rebound)
+            seeds |= got
+            tag(got, "이름 다시 묶임")
     return seeds
+
+
+def format_only(old_idx, new_idx, q):
+    """고치기 전과 고친 뒤 정의의 구문 트리가 같은가 → 같으면 이 정의는 형식만 바뀌었다(줄 바꿈·따옴표·공백·주석).
+    구문 트리(ast)는 실행에 쓰이는 구조만 담으므로, 같으면 동작도 같다. 들여쓰기로 문장이 if 밖으로 나간 것처럼
+    실행이 달라지는 변경은 트리가 달라져 여기서 걸리지 않는다. 데코레이터·기본값·타입 표시도 비교에 들어간다.
+    확실할 때만 True — 어느 쪽에 정의가 없거나, 같은 이름 정의가 둘 이상(if/else·@overload·setter)이면 False.
+    부르는 쪽 책임: 몸통이 직접 바뀐 시작점("직접"만)에만 쓴다. 간접 시작점은 원래 몸통이 같아서 잡힌 것이다."""
+    od = old_idx.defs.get(q)
+    nd = new_idx.defs.get(q) if new_idx is not None else None
+    if od is None or nd is None or od.node is None or nd.node is None or od.kind != nd.kind:
+        return False
+    if (sum(r[2] == q for r in old_idx.ranges.get(od.path, [])) != 1
+            or sum(r[2] == q for r in new_idx.ranges.get(nd.path, [])) != 1):
+        return False                             # 모듈 자체(ranges에 없음)도 여기서 빠진다
+    return ast.dump(od.node) == ast.dump(nd.node)
 
 
 def _mod_of(idx, path):
