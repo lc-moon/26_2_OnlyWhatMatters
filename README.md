@@ -18,6 +18,7 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 .
 ├── CLAUDE.md                작업 규칙 (매 세션 지킬 원칙)
 ├── README.md
+├── .github/workflows/daily-update.yml  하루 갱신 자동 실행(예약은 비용 때문에 꺼 둠, 수동 실행만)
 ├── .claude/skills/
 │   ├── 기록/                /기록 — 하루 작업 기록 + 갱신 문서 점검
 │   └── 실습일지/            /실습일지 — 주간 실습일지 원고·docx 작성
@@ -50,6 +51,7 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── llm_eval.py          LLM 단계 다듬기 채점 — 실제 호출(비용 장부·상한), 정답 함수와 꼬리표 직접 비교(놓침·지나침·걸러낸 비율)
 │   ├── llm_entry_check.py   취약 함수 → 공개 이름 확인 — LLM 전 즉시였던 이름이 LLM 꼬리표 뒤 실제 추적 두 번에서도 즉시로 남는지
 │   ├── make_records.py      미리 만들기(1차판) — 저장된 LLM 답으로 정답 사례의 DB 항목을 data/records/에 만듦(LLM 새로 안 부름)
+│   ├── daily_update.py      하루 갱신 — 최신 OSV 덤프에서 바뀐 취약점을 골라 재료·LLM Batch·DB 항목까지(D-035·D-051)
 │   ├── judge_gemini.py      모의고사 판정을 다른 회사 LLM(Gemini)으로 한 번 더 — 공개 소스만 보냄, 무료 한도로 접음(D-029)
 │   └── survey_dep_files.py  GitHub 파이썬 저장소 200개의 의존성 파일 형식·버전 고정 실측
 ├── eval/                    정답 데이터 — 사람이 채운다. 작성 규칙은 eval/README.md
