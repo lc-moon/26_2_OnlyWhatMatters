@@ -68,6 +68,7 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── llm_entry_check.py   취약 함수 → 공개 이름 확인 — LLM 전 즉시였던 이름이 LLM 꼬리표 뒤 실제 추적 두 번에서도 즉시로 남는지
 │   ├── make_records.py      미리 만들기(1차판) — 저장된 LLM 답으로 정답 사례의 DB 항목을 data/records/에 만듦(LLM 새로 안 부름)
 │   ├── daily_update.py      하루 갱신 — 최신 OSV 덤프에서 바뀐 취약점을 골라 재료·LLM Batch·DB 항목까지(D-035·D-051)
+│   ├── on_demand.py         DB 항목 그때 만들기 — 검사 중 항목이 없는 취약점을 하루 갱신과 같은 순서로 실시간 생성(기본 꺼짐, D-055)
 │   ├── perf_sample.py       성과 측정 — DB 항목 있는 취약 버전을 고정한 공개 저장소 100개를 뽑아 판정 분포(소스는 판정 후 삭제)
 │   ├── judge_gemini.py      모의고사 판정을 다른 회사 LLM(Gemini)으로 한 번 더 — 공개 소스만 보냄, 무료 한도로 접음(D-029)
 │   └── survey_dep_files.py  GitHub 파이썬 저장소 200개의 의존성 파일 형식·버전 고정 실측
