@@ -4,15 +4,11 @@
 JSON에는 판정·파일 경로·줄 번호·라이브러리 이름·공개 권고문 요약만 담는다(사용자 소스 줄은 담지 않는다).
 """
 
-import gzip
 import hashlib
 import json
-import threading
-from pathlib import Path
 
 from onlywhatmatters import __main__ as cli
 from onlywhatmatters import osvdb, usercode
-from onlywhatmatters.deps import normalize
 
 from . import config
 
@@ -23,30 +19,6 @@ osvdb.DEFAULT_ZIP = config.DATA_DIR / "raw" / "PyPI_all.zip"
 osvdb.DEFAULT_META = config.DATA_DIR / "raw" / "PyPI_all.meta.json"
 
 PENDING = "분석 중"   # 버전 대조만 끝나고 함수 분석을 기다리는 상태
-
-# DB 항목 읽기 빠르게: usercode.load_entries는 부를 때마다 모든 항목(압축 72MB)을 풀어 패키지 이름을 본다
-# (시연 프로젝트 취약 버전 57건 → 459초, 12/7 측정). 파일마다 패키지 이름·형식을 한 번만 읽어 기억하고
-# 맞는 파일만 푼다. 고르는 파일·기준(형식 버전, 정규화한 이름)·순서는 원래 함수와 같다 — 판정은 바뀌지 않는다
-_index, _index_lock = {}, threading.Lock()
-
-
-def _load_entries(folder=usercode.RECORDS_DIR, package=None):
-    out = []
-    with _index_lock:
-        for p in sorted(Path(folder).glob("*.json.gz")):
-            st = p.stat()
-            key = (st.st_size, st.st_mtime_ns)
-            cached = _index.get(p)
-            e = None
-            if cached is None or cached[0] != key:
-                e = json.loads(gzip.decompress(p.read_bytes()).decode("utf-8"))
-                _index[p] = cached = (key, normalize(e.get("package", "")), e.get("format"))
-            if cached[2] == usercode.FORMAT and (package is None or cached[1] == normalize(package)):
-                out.append(e or json.loads(gzip.decompress(p.read_bytes()).decode("utf-8")))
-    return out
-
-
-usercode.load_entries = _load_entries   # judge_code가 부르는 이름을 바꿔 끼운다(엔진 파일은 그대로)
 
 
 def data_fingerprint():
