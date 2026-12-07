@@ -128,6 +128,22 @@ def is_dep_file(name):
         or (n.startswith("pylock.") and n.endswith(".toml"))
 
 
+def dep_files(token, full_name, branch):
+    """저장소의 라이브러리 목록 파일 이름들 — 파일 이름 목록(tree)만 보고 내용은 받지 않는다.
+    분석할 수 있는지 미리 알려 주는 용도. 돌려주는 값: {"files": [...], "complete": 목록이 잘리지 않았는지},
+    빈 저장소는 files=[], 알 수 없으면(오류) None."""
+    r = requests.get(f"{API}/repos/{full_name}/git/trees/{branch}", params={"recursive": "1"},
+                     headers={**HEADERS, "Authorization": f"Bearer {token}"}, timeout=30)
+    if r.status_code == 409:              # 커밋이 하나도 없는 빈 저장소
+        return {"files": [], "complete": True}
+    if not r.ok:
+        return None
+    body = r.json()
+    files = sorted(e["path"] for e in body.get("tree", [])
+                   if e.get("type") == "blob" and is_dep_file(e["path"].rsplit("/", 1)[-1]))
+    return {"files": files[:20], "complete": not body.get("truncated")}
+
+
 def _included(text, base):
     """requirements 파일 안의 `-r 다른파일`(deps.parse_requirements와 같은 해석)이 가리키는 경로들."""
     out = []

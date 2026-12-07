@@ -38,8 +38,8 @@ export const GRADE_CLASS = { [NOW]: "now", [UNSURE]: "unsure", [SAFE]: "safe", [
 export const STATUS_TEXT = {
   queued: "대기 중",
   fetching: "저장소 받는 중",
-  versions: "버전 대조 중",
-  code: "함수 분석 중",
+  versions: "버전 확인 중",
+  code: "코드 읽는 중",
   done: "완료",
   error: "오류",
 };

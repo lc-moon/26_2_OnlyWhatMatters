@@ -51,6 +51,8 @@ WATCH_SECONDS = int(_get("WATCH_SECONDS", "600") or 600)   # 시연 때는 5초�
 
 # 저장소 받기 한도 — 너무 큰 저장소로 서버가 멈추지 않게(넘으면 일부만 보지 않고 분석을 멈춘다)
 MAX_ARCHIVE_MB = 200
+# DB에 없는 취약점을 그때 만들기(D-035 캐시 미적중 실시간). LLM 비용이 들어 기본은 꺼 둔다 — 켜려면 OWM_ON_DEMAND=1
+ON_DEMAND = _get("OWM_ON_DEMAND") == "1"
 # 압축 폭탄 대비: 받은 tarball은 작아도 풀면 커질 수 있다. 넘으면 일부만 보지 않고 분석을 멈춘다(빠뜨리면 '여유 있음' 오판)
 MAX_FILE_MB = 5           # 풀어 쓸 파일 하나
 MAX_TOTAL_MB = 200        # 풀어 쓸 파일 합계

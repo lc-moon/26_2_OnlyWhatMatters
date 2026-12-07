@@ -47,6 +47,12 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <a className="brand" href="#/repos">
+          {/* 회색 막대 셋 중 하나만 빨강 — 여러 경고 중 중요한 것만 */}
+          <span className="brand-mark" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
           OnlyWhatMatters
         </a>
         {user && (
@@ -67,7 +73,8 @@ export default function App() {
           </nav>
         )}
       </header>
-      <main className="page">
+      {/* 화면이 바뀔 때마다 살짝 떠오르며 나타난다 */}
+      <main className="page fade-in" key={page + route.arg}>
         {page === "login" && <Login conf={conf} params={route.params} />}
         {page === "repos" && <Repos conf={conf} />}
         {page === "result" && <Result id={route.arg} />}

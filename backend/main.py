@@ -15,6 +15,7 @@ import secrets
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -52,6 +53,7 @@ async def lifespan(app):
     jobs.clean_leftovers()      # 지난번에 프로세스가 죽어 남은 받은 소스(임시 폴더)를 지운다
     stop = threading.Event()
     threading.Thread(target=jobs.watch_loop, args=(stop,), daemon=True, name="owm-watch").start()
+    threading.Thread(target=jobs.fill_loop, args=(stop,), daemon=True, name="owm-fill").start()
     yield
     stop.set()
 
@@ -111,10 +113,28 @@ def checked_repo(u, repo):
         raise HTTPException(403, str(ex))
 
 
+def grade_counts(result):
+    """등급별 수(저장소 목록의 작은 막대용). 버전이 범위로만·아예 안 적혀 판정하지 못한 라이브러리는 판단 불가로,
+    악성 라이브러리는 즉시 조치로 센다 — 빠뜨리면 확신할 수 없는 저장소가 '문제 없음'처럼 보인다."""
+    out = {}
+    for p in result.get("packages", []):
+        for v in p["vulns"]:
+            out[v["grade"]] = out.get(v["grade"], 0) + 1
+    unsure = len(result.get("ranged", [])) + len(result.get("unknown", []))
+    if unsure:
+        out["판단 불가"] = out.get("판단 불가", 0) + unsure
+    if result.get("malicious"):
+        out["즉시 조치"] = out.get("즉시 조치", 0) + len(result["malicious"])
+    return out
+
+
 def analysis_view(row, with_result=True):
     out = {k: row[k] for k in ("id", "repo", "sha", "status", "trigger", "error", "created", "finished")}
+    result = json.loads(row["result"]) if row["result"] else None
     if with_result:
-        out["result"] = json.loads(row["result"]) if row["result"] else None
+        out["result"] = result
+    elif result and row["status"] == "done":
+        out["counts"] = grade_counts(result)
     return out
 
 
@@ -171,16 +191,29 @@ def logout(request: Request):
 
 # ── 저장소·분석 ─────────────────────────────────
 
+_deps_cache = {}   # (저장소, 마지막 푸시 시각) → 목록 파일 확인 결과(파일 이름만)
+
+
 @app.get("/api/repos")
 def repos(u=Depends(current_user)):
     try:
         items, installs = github.my_repos(token_of(u))
     except github.GitHubError as ex:
         raise HTTPException(502, str(ex))
+    # 저장소마다 라이브러리 목록 파일이 있는지(파일 이름만) — 같은 커밋 시각이면 다시 묻지 않고, 여러 개는 동시에 묻는다
+    tok = token_of(u)
+    todo = [r for r in items if (r["full_name"], r["pushed_at"]) not in _deps_cache]
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for r, d in zip(todo, ex.map(lambda r: github.dep_files(tok, r["full_name"], r["default_branch"]), todo)):
+                _deps_cache[(r["full_name"], r["pushed_at"])] = d
+    for r in items:
+        r["deps"] = _deps_cache.get((r["full_name"], r["pushed_at"]))
     latest = {r["repo"]: analysis_view(r, with_result=False) for r in db.latest_analyses(u["id"])}
     subs = {s["repo"]: bool(s["confirmed"]) for s in db.user_subscriptions(u["id"])}
     for r in items:
         r["latest"] = latest.get(r["full_name"])
+        r["preparing"] = jobs.preparing(u["id"], r["full_name"])   # DB에 없는 취약점 정보를 준비 중
         r["subscribed"] = subs.get(r["full_name"])
     return {"repos": items, "installations": installs}
 
@@ -203,7 +236,9 @@ def analysis(aid: int, u=Depends(current_user)):
     row = db.get_analysis(u["id"], aid)        # 소유자 것이 아니면 없는 것과 같게
     if not row:
         raise HTTPException(404, "분석을 찾을 수 없습니다")
-    return analysis_view(row)
+    out = analysis_view(row)
+    out["fill"] = jobs.fill_view(u["id"], row["repo"], row["id"], out["result"])
+    return out
 
 
 # ── 알림 신청 ─────────────────────────────────
@@ -213,9 +248,25 @@ class SubIn(BaseModel):
     email: str
 
 
+def timeline(user_id, repo):
+    """감시 타임라인: 최근 분석마다 언제·왜(직접/저장소 변경/새 취약점) 했고, 즉시 조치가 몇 건이며 그중 직전에 없던 것이 몇 건인지."""
+    out, prev = [], None
+    for a in db.recent_analyses(user_id, repo):
+        item = {"id": a["id"], "trigger": a["trigger"], "status": a["status"], "time": a["finished"] or a["created"],
+                "sha": a["sha"][:7]}
+        if a["status"] == "done" and a["result"]:
+            now = set(engine.now_keys(json.loads(a["result"])))
+            item["now"] = len(now)
+            item["new"] = len(now - prev) if prev is not None else None
+            prev = now
+        out.append(item)
+    return out
+
+
 def sub_view(s):
     return {"repo": s["repo"], "email": s["email"], "confirmed": bool(s["confirmed"]),
-            "last_check": s["last_check"], "last_note": s["last_note"], "now_count": len(json.loads(s["last_now"] or "[]"))}
+            "last_check": s["last_check"], "last_note": s["last_note"], "now_count": len(json.loads(s["last_now"] or "[]")),
+            "timeline": timeline(s["user_id"], s["repo"])}
 
 
 @app.get("/api/subscriptions")
@@ -229,6 +280,9 @@ def subscribe(body: SubIn, u=Depends(current_user)):
     if not mailer.valid_email(email):
         raise HTTPException(400, "이메일 주소 형식이 아닙니다")
     info = checked_repo(u, body.repo)
+    # 기준점(확인할 때의 최근 분석)이 없으면 첫 검사 때 모든 즉시 조치를 '새로 생김'으로 보내게 된다 — 분석부터
+    if not db.latest_done(u["id"], info["full_name"]):
+        raise HTTPException(400, "이 저장소를 먼저 분석해 주세요. 분석 결과가 알림의 기준이 됩니다")
     # 확인 메일 폭탄 막기: 사용자마다 10분에 3통, 서비스 전체로 1시간에 100통(보내는 Gmail 한도·정지 대비)
     if not allow(("mail", u["id"]), 3, 600) or not allow(("mail-all",), 100, 3600):
         raise HTTPException(429, "확인 메일을 너무 자주 보냈습니다. 10분쯤 뒤에 다시 시도해 주세요")
@@ -284,4 +338,5 @@ if (DIST / "assets").is_dir():
 def index():
     if not (DIST / "index.html").exists():
         return {"message": "화면이 아직 빌드되지 않았습니다: frontend 폴더에서 npm run build"}
-    return FileResponse(DIST / "index.html")
+    # 첫 페이지는 매번 새로 받게 한다 — 새로 배포한 화면 파일(이름에 해시가 붙음)을 바로 가리키도록
+    return FileResponse(DIST / "index.html", headers={"Cache-Control": "no-cache"})

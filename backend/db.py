@@ -161,6 +161,14 @@ def latest_analyses(user_id):
                          (user_id,)).fetchall()
 
 
+def recent_analyses(user_id, repo, n=8):
+    """한 저장소의 최근 분석 n개(오래된 것부터) — 알림 화면의 감시 타임라인용."""
+    with conn() as c:
+        rows = c.execute("""SELECT * FROM analyses WHERE user_id=? AND repo=? ORDER BY id DESC LIMIT ?""",
+                         (user_id, repo, n)).fetchall()
+    return rows[::-1]
+
+
 def latest_done(user_id, repo):
     with conn() as c:
         return c.execute("""SELECT * FROM analyses WHERE user_id=? AND repo=? AND status='done'

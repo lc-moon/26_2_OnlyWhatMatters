@@ -6,7 +6,9 @@
 
 import json
 import logging
+import queue
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -91,6 +93,7 @@ def run_analysis(aid, user_id, repo, sha=None):
             db.update_analysis(aid, status="code", result=result)      # 버전 대조 결과를 먼저 보여 준다
             result = engine.code_stage(tmp, result, state)
         db.update_analysis(aid, status="done", result=result, finished=int(time.time()))
+        schedule_fill(user_id, repo, result, aid)       # DB에 없는 취약점이 있으면(켜져 있을 때) 만들기를 맡긴다
         return result
     except NeedLogin:
         db.update_analysis(aid, status="error", error="GitHub 로그인이 만료됨 — 다시 로그인해 주세요",
@@ -109,6 +112,92 @@ def start_analysis(user_id, repo):
     aid = db.new_analysis(user_id, repo)
     pool.submit(run_analysis, aid, user_id, repo)
     return aid
+
+
+# ── DB에 없는 취약점을 그때 만들기(D-035 캐시 미적중 실시간, 기본 꺼짐) ─────────
+# 분석 결과에 "DB 항목 없음"인 취약점이 있으면 스레드 하나가 한 번에 하나씩 엔진의 on_demand.fill을 부르고,
+# 하나라도 만들어지면 그 저장소를 다시 분석한다. 사용자 코드는 넘기지 않는다(공개 권고문·커밋만 LLM에 감).
+# 상태는 메모리에만 둔다 — 서버를 다시 켜면 진행 중이던 준비는 사라지고, 다음 분석 때 다시 맡겨진다.
+_fill_queue = queue.Queue()
+FILL = {}            # (사용자, 저장소) → {"state": queued/running/done, "ids", "statuses", "from_aid", "new_aid"}
+_tried = {}          # 취약점 ID → 마지막 fill 상태(같은 프로세스에서 다시 만들지 않는다. "상한"은 다음 날 다시)
+_fill_lock = threading.Lock()
+
+
+def missing_ids(result):
+    return sorted({v["id"] for p in result.get("packages", []) for v in p["vulns"] if v.get("missing")})
+
+
+def fill(ids):
+    """엔진 쪽 scripts/on_demand.fill — 개발 서버는 가짜로 바꿔 끼운다."""
+    scripts = str(config.ROOT / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import on_demand
+    return on_demand.fill(ids)
+
+
+def schedule_fill(user_id, repo, result, aid):
+    if not config.ON_DEMAND:
+        return
+    with _fill_lock:
+        ids = [i for i in missing_ids(result) if _tried.get(i) in (None, "상한")]
+        key = (user_id, repo)
+        if not ids or (key in FILL and FILL[key]["state"] in ("queued", "running")):
+            return
+        FILL[key] = {"state": "queued", "ids": ids, "statuses": {}, "from_aid": aid, "new_aid": None}
+    _fill_queue.put(key)
+
+
+def fill_view(user_id, repo, aid, result):
+    """화면용: 이 분석에서 준비 중인 것·끝난 것. 꺼져 있으면 enabled=False(지금처럼 판단 불가 그대로)."""
+    job = FILL.get((user_id, repo))
+    out = {"enabled": config.ON_DEMAND, "missing": len(missing_ids(result)) if result else 0}
+    if job and (job["from_aid"] == aid or job["new_aid"] == aid):
+        out.update(state=job["state"], ids=job["ids"], statuses=job["statuses"],
+                   new_aid=job["new_aid"] if job["from_aid"] == aid else None)
+    return out
+
+
+def preparing(user_id, repo):
+    job = FILL.get((user_id, repo))
+    return bool(job and job["state"] in ("queued", "running"))
+
+
+def fill_loop(stop):
+    while not stop.is_set():
+        try:
+            key = _fill_queue.get(timeout=1)
+        except queue.Empty:
+            continue
+        fill_one(key)
+
+
+def fill_one(key):
+    """맡겨진 한 건: fill → 하나라도 만들어지면 다시 분석(알림 받는 저장소면 감시 경로로, 새 즉시 조치만 메일)."""
+    job = FILL[key]
+    job["state"] = "running"
+    try:
+        statuses = fill(job["ids"])
+    except Exception as ex:
+        log.error("취약 함수 정보 만들기 실패: %s", type(ex).__name__)
+        statuses = {i: "실패" for i in job["ids"]}
+    job["statuses"] = statuses
+    _tried.update(statuses)
+    user_id, repo = key
+    if "만듦" in statuses.values():
+        # 알림을 받는 저장소면 감시 경로로 다시 검사(새 즉시 조치만 메일), 아니면 그냥 다시 분석해 결과를 저장
+        subs = [s for s in db.user_subscriptions(user_id) if s["repo"] == repo and s["confirmed"]]
+        if subs:
+            watch_once(True, key)
+            last = db.latest_done(user_id, repo)
+            job["new_aid"] = last["id"] if last and last["id"] != job["from_aid"] else None
+        else:
+            aid = db.new_analysis(user_id, repo, "새 정보 반영")
+            run_analysis(aid, user_id, repo)
+            job["new_aid"] = aid
+    job["state"] = "done"
+    log.info("취약 함수 정보 만들기 %s: %s", repo, statuses)
 
 
 # ── 감시 ─────────────────────────────────

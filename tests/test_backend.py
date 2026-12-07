@@ -95,6 +95,29 @@ class FetchTest(unittest.TestCase):
                 self.fetch({"requirements.txt": "-r big.txt\n", "big.txt": "a==1\n" * 400})
 
 
+class DepFilesTest(unittest.TestCase):
+    """분석 가능 여부 미리 보기: 파일 이름 목록에서 라이브러리 목록 파일만 고른다(내용은 받지 않음)."""
+
+    def fake(self, status, body=None):
+        class R:
+            status_code, ok = status, status < 400
+            def json(self):
+                return body
+        return lambda *a, **k: R()
+
+    def test_picks_dep_files(self):
+        tree = {"tree": [{"path": "app/main.py", "type": "blob"}, {"path": "requirements.txt", "type": "blob"},
+                         {"path": "svc/uv.lock", "type": "blob"}, {"path": "docs", "type": "tree"}], "truncated": False}
+        with mock.patch.object(github.requests, "get", self.fake(200, tree)):
+            self.assertEqual(github.dep_files("t", "me/r", "main"), {"files": ["requirements.txt", "svc/uv.lock"], "complete": True})
+
+    def test_empty_repo_and_error(self):
+        with mock.patch.object(github.requests, "get", self.fake(409)):
+            self.assertEqual(github.dep_files("t", "me/r", "main"), {"files": [], "complete": True})
+        with mock.patch.object(github.requests, "get", self.fake(500)):
+            self.assertIsNone(github.dep_files("t", "me/r", "main"))
+
+
 class RedactTest(unittest.TestCase):
     def test_hides_secrets_in_access_log(self):
         rec = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s "%s %s"', (
@@ -171,6 +194,16 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(codes, [200, 200, 200, 429])
         main._hits.clear()
 
+    def test_subscribe_needs_analysis(self):
+        H = {"X-OWM": "1"}
+        main._hits.clear()
+        with db.conn() as c:
+            c.execute("DELETE FROM analyses WHERE user_id=1")
+        r = self.c1.post("/api/subscriptions", json={"repo": "me/repo", "email": "me@example.com"}, headers=H)
+        self.assertEqual(r.status_code, 400)
+        aid = db.new_analysis(1, "me/repo")
+        db.update_analysis(aid, status="done", result={"packages": []})
+
     def test_api_docs_hidden(self):
         for path in ("/docs", "/redoc", "/openapi.json"):
             self.assertEqual(self.c1.get(path).status_code, 404, path)
@@ -225,6 +258,40 @@ class JobsTest(unittest.TestCase):
             mailer.send("a@example.com", "s", "t")
         self.assertEqual(seen["ctx"].verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(seen["ctx"].check_hostname)
+
+
+class CountsTest(unittest.TestCase):
+    def test_unpinned_is_not_shown_as_clean(self):
+        # 버전을 안 적어 판정 못 한 라이브러리가 '문제 없음'으로 보이면 안 된다
+        r = {"packages": [], "ranged": [{"name": "werkzeug"}], "unknown": [{"name": "numexpr"}], "malicious": []}
+        self.assertEqual(main.grade_counts(r), {"판단 불가": 2})
+
+
+class FillTest(unittest.TestCase):
+    """DB에 없는 취약점 그때 만들기: 꺼져 있으면 아무것도 맡기지 않고, 켜져 있으면 만든 뒤 다시 분석한다."""
+
+    R = {"packages": [{"name": "w", "vulns": [{"id": "GHSA-1", "missing": True}, {"id": "GHSA-2", "missing": False}]}]}
+
+    def setUp(self):
+        db.init()
+        jobs.FILL.clear()
+        jobs._tried.clear()
+
+    def test_off_does_nothing(self):
+        with mock.patch.object(config, "ON_DEMAND", False):
+            jobs.schedule_fill(1, "me/repo", self.R, 10)
+        self.assertEqual(jobs.FILL, {})
+
+    def test_on_fills_then_reanalyzes_once(self):
+        ran = []
+        with mock.patch.object(config, "ON_DEMAND", True),                 mock.patch.object(jobs, "fill", lambda ids: {i: "만듦" for i in ids}),                 mock.patch.object(jobs, "run_analysis", lambda aid, u, r: ran.append(r)),                 mock.patch.object(jobs._fill_queue, "put", lambda k: None):
+            jobs.schedule_fill(1, "me/repo", self.R, 10)
+            self.assertEqual(jobs.FILL[(1, "me/repo")]["ids"], ["GHSA-1"])     # DB 항목 없는 것만
+            jobs.fill_one((1, "me/repo"))
+            self.assertEqual(ran, ["me/repo"])
+            self.assertEqual(jobs.FILL[(1, "me/repo")]["state"], "done")
+            jobs.schedule_fill(1, "me/repo", self.R, 11)                    # 이미 해 본 것은 다시 맡기지 않는다
+            self.assertEqual(jobs.FILL[(1, "me/repo")]["from_aid"], 10)
 
 
 class ResetTest(unittest.TestCase):

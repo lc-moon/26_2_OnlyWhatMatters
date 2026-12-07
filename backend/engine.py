@@ -53,6 +53,9 @@ def version_stage(root):
         "snapshot": snapshot,
         "files": files,
         "package_count": len(dependencies),
+        # 확인한 라이브러리 전체(이름·버전·어느 파일) — 문제가 없는 저장소도 "무엇을 검사했는지" 보여 주려고
+        "deps": sorted(({"name": d.name, "version": d.version, "source": d.source}
+                        for d in {d.name: d for d in dependencies}.values()), key=lambda x: x["name"]),
         "pinned_count": sum(d.version is not None for d in dependencies),
         "packages": list(by_pkg.values()),
         "malicious": [{"name": d.name, "version": d.version, "id": rec["id"], "exact": exact, "source": d.source}
@@ -77,6 +80,7 @@ def code_stage(root, result, state):
             v["grade"] = r.grade
             v["hits"] = [{"path": h.path, "line": h.line, "grade": h.grade, "reason": h.reason} for h in r.hits]
             v["floors"] = list(r.floors)
+            v["missing"] = any(f.startswith("DB 항목 없음") for f in r.floors)   # 취약 함수 정보가 아직 없는 취약점
             v["condition"] = r.condition if r.grade != usercode.SAFE else ""
     result["lock_needed"] = cli.needs_lock(verdicts)
     return result
