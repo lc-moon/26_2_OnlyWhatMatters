@@ -43,3 +43,5 @@ node_modules/
 frontend/dist/
 backend/service.db
 backend/outbox/
+backend/dev.db
+backend/dev_outbox/
