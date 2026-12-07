@@ -71,6 +71,11 @@ DB `backend/dev.db`·메일 `backend/dev_outbox/`는 서비스와 따로이고 �
   ssh owm@… 'cd ~/owm && tar -xzf ~/code.tgz && sudo systemctl restart owm'
   ```
   데이터(`data/raw/PyPI_current.*`, `data/records/`)는 `~/owm/data/`에 같은 방식으로. 서버 `backend/.env`는 `PUBLIC_URL`만 배포 주소
+- 그때 만들기·하루 갱신(엔진 `scripts/`)도 서버에 있고 평소엔 꺼 둔다. 켜고 끄기(서버 안에서): `~/owm/owm-switch.sh ondemand on|off`,
+  `~/owm/owm-switch.sh daily on|off`(systemd 타이머 owm-daily 매일 04:30 KST·owm-collect 15분마다), `~/owm/owm-switch.sh status`.
+  API 키는 사용자가 `~/owm/.env`(600)에 직접 넣는다. 작업 폴더 `~/owm-external`
+- **한계(12/7 시험): 서버 지역(홍콩)에서는 Anthropic API가 막혀 있다**(키 없이도 403 forbidden "Request not allowed", 한국에선 정상).
+  그래서 서버의 그때 만들기는 LLM 없이 엔진 추적만으로 항목을 만든다(표시 'LLM 정리 전'). LLM까지 쓰려면 API가 되는 지역으로 서버를 옮겨야 한다
 - 한계: 서버의 OSV 덤프·DB 항목은 자동으로 갱신되지 않는다(하루 갱신은 노트북에서만) — "새 취약점" 감지는 데이터를 다시 올려야 동작
 
 ## 지키는 것 (CLAUDE.md 보안 요구사항)
