@@ -136,6 +136,13 @@ FEATURES = {
                                   # 그 객체의 생성자는 읽을 때가 아니라 만들 때 실행된다. 직접 만드는 곳은 호출 연결로 따로 잇는다
     "const_args": True,           # 고친 줄이 읽는 매개변수에 경로 위 호출이 모두 글자 상수만 넘기면 그 호출은 약한 연결 —
                                   # 상수만 들어오면 외부 입력이 닿지 않는다(옵션 이름이 글자로 고정된 오탐). 판단 불가까지만 내린다
+    # 최종 채점 뒤 엔진 수정(12/7, 공개 이름 확인에서 C().m() 3개가 판단 불가로 내려감)
+    "call_attr": True,            # C().m()·f().m() — 만든 객체의 클래스를 알면 x = C(); x.m()과 같이 C.m을 확정 호출로 잇는다
+    "ctor_other": True,           # 단 C의 __new__ 또는 메타클래스 __call__이 C(와 하위 클래스)가 아닌 클래스 객체를 분명히 돌려주면
+                                  # 만든 객체가 C가 아니다 → 두 규칙 모두 예전처럼 같은 이름 추정(약한 연결)으로 둔다
+    "ctor_external": True,        # C(또는 조상)의 부모·메타클래스가 패키지 밖이면 C(...)가 무엇을 돌려줄지 코드로 다 볼 수 없다
+                                  # (zope 인터페이스 IFoo(obj)는 다른 클래스의 어댑터를 돌려줌 — 12/7 DB 비교에서 실제 경로 4개 누락).
+                                  # 그런 클래스는 C.m 확정 연결에 더해 예전의 같은 이름 추정도 남긴다 — 예전보다 빠지는 후보가 없다
 }
 # 5단계 규칙 스위치 전체(시험에서 한꺼번에 끄고 하나씩 켜 보는 데 쓴다)
 STEP5_RULES = ("factory_needs_ctor", "override_weak", "class_reg_needs_ctor", "ref_weak", "arg_weak", "nested_weak",
@@ -1713,6 +1720,63 @@ class Index:
             return {q}
         return set(self.returns.get(q, ()))
 
+    def made_class(self, d, value):
+        """(call_attr·지역 변수 규칙) 식이 만드는 객체의 클래스가 하나로 정해지면 그 클래스, 아니면 None.
+        ctor_other면 __new__·메타클래스 __call__이 다른 클래스 객체를 돌려주는 클래스는 None(만든 객체가 그 클래스가 아님)."""
+        cs = self._value_classes(d, value)
+        if len(cs) != 1:
+            return None
+        c = next(iter(cs))
+        return None if FEATURES["ctor_other"] and self.ctor_returns_other(c) else c
+
+    def external_class(self, cls):
+        """(ctor_external) cls나 그 조상의 부모·메타클래스 중 패키지 안 클래스로 풀리지 않는 것이 있는가(object는 제외)."""
+        cache = self.__dict__.setdefault("_external_cache", {})
+        if cls in cache:
+            return cache[cls]
+        cache[cls] = False                       # 되부름 막기
+        out = False
+        for c in [cls, *_ancestors(self, cls)]:
+            d = self.defs.get(c)
+            node = getattr(d, "node", None) if d else None
+            if not isinstance(node, ast.ClassDef):
+                continue
+            exprs = list(node.bases) + [k.value for k in node.keywords if k.arg == "metaclass"]
+            for b in exprs:
+                dotted = _dotted(b)
+                if dotted == "object":
+                    continue
+                q = self._resolve_in_scope(d.module, dotted) if dotted else None
+                if not q or q not in self.defs or self.defs[q].kind != "class":
+                    out = True
+        cache[cls] = out
+        return out
+
+    def ctor_returns_other(self, cls):
+        """C(...)가 C가 아닌 객체를 돌려줄 수 있는가: C의 __new__, 또는 C(와 부모)의 메타클래스 __call__에
+        `return 다른클래스(...)`·`return 다른클래스를_돌려주는_함수(...)`가 있다. C의 하위 클래스를 돌려주는 것은
+        같은 메서드가 재정의로 이어지므로 다르다고 보지 않는다. 분명한 경우만 — super().__new__(cls) 등 모르는 식은 무시"""
+        cache = self.__dict__.setdefault("_ctor_other_cache", {})
+        if cls in cache:
+            return cache[cls]
+        cache[cls] = False                       # 되부름 막기
+        mine = {cls} | _descendants(self, cls)
+        makers = [self.lookup_attr(cls, "__new__")]
+        for c in [cls, *_ancestors(self, cls)]:
+            meta = self.metaclass_of.get(c)
+            if meta:
+                makers.append(self.lookup_attr(meta, "__call__"))
+        out = False
+        for m in makers:
+            md = self.defs.get(m) if m else None
+            if not md or md.kind not in ("function", "method"):
+                continue
+            for n in ast.walk(md.node):
+                if isinstance(n, ast.Return) and n.value is not None and self._value_classes(md, n.value) - mine:
+                    out = True
+        cache[cls] = out
+        return out
+
     # ── 3. 경로 풀기 ─────────────────────────────────────
     def resolve(self, dotted, _seen=None):
         """'gradio.Blocks' 같은 경로 → 실제 정의 qname(재노출·별칭·반환 타입·속성 타입을 따라감). 못 풀면 None."""
@@ -2045,7 +2109,7 @@ class Index:
     def _scan(self, mod, user, node, cls, calls_only=False, as_call=False):
         is_func = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         local_imports, local_names, local_types, self_names = {}, set(), {}, set()
-        annotated = set()
+        annotated, weak_typed = set(), set()
         if is_func:
             a = node.args
             params = a.posonlyargs + a.args + a.kwonlyargs
@@ -2066,9 +2130,11 @@ class Index:
             d = self.defs.get(user)
             for n in ast.walk(node):
                 if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and d:
-                    cs = self._value_classes(d, n.value)
-                    if len(cs) == 1:
-                        local_types.setdefault(n.targets[0].id, cs.pop())
+                    c = self.made_class(d, n.value)
+                    if c:
+                        local_types.setdefault(n.targets[0].id, c)
+                        if FEATURES["ctor_external"] and self.external_class(c):
+                            weak_typed.add(n.targets[0].id)
             if FEATURES["with_enter"] and d:
                 for n in ast.walk(node):
                     if isinstance(n, (ast.With, ast.AsyncWith)):
@@ -2103,6 +2169,7 @@ class Index:
         # import 때 실행되는 식에서 이름을 값으로 담기만 한 것은, 그 식에 호출이 있을 때만(담았다가 부를 수 있을 때만) 약하게 잇는다
         v.import_refs = calls_only and not as_call and any(isinstance(c, ast.Call) for c in ast.walk(node))
         v.annotated = annotated - {first} if is_func and self_names else annotated
+        v.weak_typed = weak_typed - {first} if is_func and self_names else weak_typed
         if as_call:
             v.calls.add(id(node))                # 데코레이터 이름(@register)은 함수를 넘겨 부르는 호출이다
         v.visit(node)
@@ -2173,6 +2240,7 @@ class _RefVisitor(ast.NodeVisitor):
         self.calls_only = False                  # import 때 실행되는 식: 호출은 그대로, 이름을 담기만 한 것은 약하게(import_refs)
         self.import_refs = False
         self.annotated = set()                   # 타입 표시로 클래스를 정한 매개변수
+        self.weak_typed = set()                  # (ctor_external) 패키지 밖 부모를 둔 클래스로 만든 지역 변수
         self.guards = []                         # 지금 읽는 문장을 감싼 if 조건 [(조건식, 참 쪽인가)] — const_branch
 
     def _how(self, node):
@@ -2836,9 +2904,11 @@ class _RefVisitor(ast.NodeVisitor):
             return
         if isinstance(base, ast.Name) and base.id in self.local_types:
             self._chain(self.local_types[base.id], attrs, how, overrides=True)
-            if base.id in self.annotated:       # 타입 표시는 강제되지 않는다 — 다른 클래스의 같은 이름도 약하게
+            if base.id in self.annotated or base.id in self.weak_typed:   # 타입 표시는 강제되지 않는다 — 다른 클래스의 같은 이름도 약하게
                 for a in attrs:
                     idx._guess(a, self.user, how)
+            if base.id in self.weak_typed:       # 예전(클래스를 모를 때)과 같게 __getattr__ 등 추정도
+                self._attr_unknown()
             return
         if isinstance(base, ast.Name) and base.id in getattr(self, "local_alts", {}):
             # 반복문 변수가 모듈 목록의 원소 — 목록에 든 모듈 각각의 같은 이름을 확정으로 잇는다(vllm CMD_MODULES)
@@ -2859,6 +2929,18 @@ class _RefVisitor(ast.NodeVisitor):
                 self._attr_unknown()
             self.generic_visit(base)
             return
+        if isinstance(base, ast.Call) and FEATURES["call_attr"] and self.user in idx.defs:
+            # C().m() — 만든 객체의 클래스를 알면 x = C(); x.m()과 같게 확정으로 잇는다(만드는 호출 자체는 아래에서 읽는다)
+            c = idx.made_class(idx.defs[self.user], base)
+            if c:
+                self._chain(c, attrs, how, overrides=True)
+                if FEATURES["ctor_external"] and idx.external_class(c):
+                    # 패키지 밖 부모·메타클래스 — 다른 객체가 나올 수 있어 예전의 같은 이름 추정도 남긴다
+                    for a in attrs:
+                        idx._guess(a, self.user, how)
+                    self._attr_unknown()
+                self.visit(base)
+                return
         if isinstance(base, ast.Name) and base.id not in self.local_names:
             # 가장 긴 풀리는 경로까지 확정으로 잇고, 그 뒤(인스턴스의 속성 등)는 추정
             resolved_upto = 0
