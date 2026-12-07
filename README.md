@@ -41,10 +41,13 @@ GitHub 저장소를 연결하면 사용 중인 오픈소스 라이브러리의 �
 │   ├── mailer.py            메일(SMTP, 없으면 backend/outbox/에 .eml 파일)
 │   ├── config.py            backend/.env 읽기(엔진 데이터 폴더 위치 포함)
 │   ├── reset.py             시연 준비: 저장소 하나의 분석 기록·알림 신청 지우기
+│   ├── devserver.py         개발용 시뮬레이션 서버(가짜 GitHub·가짜 저장소·메일함·초기화, localhost:8100)
+│   ├── dev_fixtures/        시뮬레이션 저장소 5개(시연 앱 v1·v2, 깨끗한 앱, lock 없는 앱, 목록 파일 없는 앱, DB에 없는 취약점 앱)
 │   └── .env.example         설정 예시
 ├── frontend/                화면(React + Vite) — 로그인 / 저장소 선택·분석 / 결과 / 알림 신청
 │   ├── src/pages/           화면 4개
-│   └── 디자인_프롬프트.md    Claude Design에 넣을 화면 설명
+│   ├── DESIGN.md            화면 규칙(색은 등급에만, 글꼴, 화면별 시각화, 피할 것) — 화면을 고칠 때 기준
+│   └── 디자인_프롬프트.md    Claude Design에 넣을 화면 설명(처음 화면용, 지금 기준은 DESIGN.md)
 ├── examples/demo_project/   시연용 가상 프로젝트 (설치하지 않고 읽기만 함)
 ├── examples/range_project/  시연용 — 범위로만 적힌 의존성의 판정
 ├── scripts/
