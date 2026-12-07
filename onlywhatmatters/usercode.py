@@ -144,6 +144,10 @@ def load_entries(folder=RECORDS_DIR, package=None):
     """저장된 DB 항목. 형식 버전이 다른 항목은 건너뛴다(그 취약점은 항목 없음 → 판단 불가)."""
     out = []
     for p in sorted(Path(folder).glob("*.json.gz")):
+        # 파일 이름이 '패키지__ID__출처'라 이름만 보고 다른 패키지 파일은 풀지 않는다(풀기가 대부분의 시간).
+        # 이름 거르기는 넓게만 거른다 — 최종 판단은 아래 항목 안의 package로 한다
+        if package is not None and not normalize(p.name).startswith(normalize(package) + "-"):
+            continue
         e = json.loads(gzip.decompress(p.read_bytes()).decode("utf-8"))
         if e.get("format") == FORMAT and (package is None or normalize(e["package"]) == normalize(package)):
             out.append(e)

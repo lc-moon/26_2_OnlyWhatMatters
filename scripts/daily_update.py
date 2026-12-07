@@ -5,6 +5,7 @@
         --days: 기록이 없을 때(첫 실행) 며칠 전부터 바뀐 것을 볼지
     py scripts/daily_update.py collect   Batch가 끝났으면 답을 받고 DB 항목을 만든다(안 끝났으면 그대로 둠)
     py scripts/daily_update.py status    묶음별 상태 집계
+    py scripts/daily_update.py remake [--jobs=6]   엔진이 바뀐 뒤 완료 묶음의 재료·DB 항목을 다시 만든다(LLM 안 부름)
 
 - 대상: 별칭 묶음 중 항목의 수정 시각이 지난번 기록과 다른 것(새로 공개 + 이미 있던 항목에 커밋 링크가 붙는 등).
   철회는 OSV 묶기에서 빠지고, 악성(MAL-)은 LLM 없이 CLI가 경고한다. 덤프 항목 수가 지난번보다 10% 넘게 줄면 멈춘다
@@ -90,6 +91,20 @@ def fingerprint(urls, adv):
     return hashlib.sha256(json.dumps([keys, adv["summary"], adv["details"]], ensure_ascii=False).encode()).hexdigest()[:16]
 
 
+def group_args(g, es, members, by_commit):
+    """별칭 묶음 하나 → (대표 ID, 커밋들, 패키지, 권고문, 같은 커밋을 쓰는 다른 권고문)."""
+    adv = lm.advisory(es)
+    rep = next((i for i in adv["ids"] if i.startswith("GHSA")), es[0]["id"])
+    urls = fix_commits(es)
+    pkg = next((a["package"]["name"] for e in es for a in e.get("affected") or []
+                if a.get("package", {}).get("ecosystem") == "PyPI"), "")
+    sib = {}
+    for u in urls:
+        k = lm.commit_key(*lm.COMMIT_KEY.search(u).groups())
+        sib[k] = [lm.advisory(members[o]) for o in sorted(by_commit.get(k, set()) - {g})]
+    return rep, urls, pkg, adv, sib
+
+
 def changed_groups(st, since):
     """→ (할 일 [(대표 ID, 커밋들, 패키지, 권고문, 다른 권고문, 지문, {항목: 수정 시각})], 건너뛴 묶음의 {항목: 수정 시각})."""
     with zipfile.ZipFile(osvdb.CURRENT_ZIP) as zf:
@@ -105,23 +120,18 @@ def changed_groups(st, since):
         mods = {e["id"]: e.get("modified", "") for e in es}
         if first:
             if max(mods.values()) < since:
+                # 기준 시각보다 오래된 묶음은 처음부터 대상이 아니다 — 지금 수정 시각을 기록해 둔다.
+                # 기록하지 않으면 다음 실행이 이 묶음들을 전부 "바뀜"으로 본다(12/7 발견: 4,454묶음)
+                skipped.update(mods)
                 continue
         elif all(st["entries"].get(i) == v for i, v in mods.items()):
             continue
-        adv = lm.advisory(es)
-        rep = next((i for i in adv["ids"] if i.startswith("GHSA")), es[0]["id"])
-        urls = fix_commits(es)
-        pkg = next((a["package"]["name"] for e in es for a in e.get("affected") or []
-                    if a.get("package", {}).get("ecosystem") == "PyPI"), "")
+        rep, urls, pkg, adv, sib = group_args(g, es, members, by_commit)
         fp = fingerprint(urls, adv) if urls else None
         old = st["groups"].get(rep, {})
         if not urls or not pkg or (old.get("status") in ("완료", "영구 실패") and old.get("fingerprint") == fp):
             skipped.update(mods)
             continue
-        sib = {}
-        for u in urls:
-            k = lm.commit_key(*lm.COMMIT_KEY.search(u).groups())
-            sib[k] = [lm.advisory(members[o]) for o in sorted(by_commit.get(k, set()) - {g})]
         todo.append((rep, urls, pkg, adv, sib, fp, mods))
     todo.sort(key=lambda t: max(t[6].values()))
     return todo, skipped
@@ -193,6 +203,44 @@ def cmd_collect():
     cmd_status()
 
 
+def cmd_remake(jobs):
+    """엔진(추적 규칙)이 바뀐 뒤: 완료된 묶음의 재료를 다시 만들고 DB 항목을 새로 만든다. LLM은 부르지 않는다 —
+    LLM 입력(재료 해시)이 저장된 답과 같은 묶음만 만들고, 다른 묶음은 알리기만 한다(그 답은 새로 물어야 함)."""
+    from onlywhatmatters import llm
+    st = load_state()
+    done = {r for r, g in st["groups"].items() if g["status"] == "완료"}
+    _, members, by_commit = lm.osv_groups(osvdb.CURRENT_ZIP)
+    todo = []
+    for g, es in members.items():
+        if any(e["id"].startswith("MAL-") for e in es):
+            continue
+        rep, urls, pkg, adv, sib = group_args(g, es, members, by_commit)
+        if rep in done:
+            todo.append((DS, rep, rep, urls, pkg, None, "없음", adv, sib))
+    print(f"다시 만들 묶음 {len(todo)} / 완료 {len(done)}", flush=True)
+    with ProcessPoolExecutor(max_workers=jobs) as ex:
+        for i, line in enumerate(ex.map(lm.run_one, todo), 1):
+            print(f"[{i}/{len(todo)}] {line}", flush=True)
+    C.cached_source = fetch_on_miss
+    stale = []
+    for _, rep, *_ in todo:
+        mat, _ = E.load(DS, rep)
+        if not mat["commits"] and mat.get("errors"):     # 소스 받기 실패 등 — 지난 항목을 그대로 둔다
+            stale.append(f"{rep}(재료 실패)")
+            continue
+        keys =[(E.answer_file(RND, DS, mat["id"], cm["sha"]), E.mat_of(mat, cm)) for cm in mat["commits"]]
+        if any(f.exists() and json.loads(f.read_text(encoding="utf-8")).get("key") != llm.material_key(mt) for f, mt in keys):
+            stale.append(rep)
+            continue
+        lines = mr.make(rep, DS, RND)
+        st["groups"][rep].update(records=len(lines), done=dt.datetime.now(KST).isoformat(timespec="seconds"))
+        for line in lines:
+            print(line)
+    save_state(st)
+    print(f"만들지 않은 묶음(LLM 입력이 바뀜·재료 실패) {len(stale)}: {stale}")
+    cmd_status()
+
+
 def cmd_status():
     st = load_state()
     gs = st["groups"].values()
@@ -210,6 +258,8 @@ def main():
         cmd_run(since, int(opt.get("jobs", 6)), "no-download" not in opt)
     elif cmd == "collect":
         cmd_collect()
+    elif cmd == "remake":
+        cmd_remake(int(opt.get("jobs", 6)))
     elif cmd == "status":
         cmd_status()
     else:

@@ -87,10 +87,12 @@ def analyze(root):
 
 def judge_code(root, vulnerable, dependencies, records_dir=usercode.RECORDS_DIR):
     """취약 버전마다 사용자 코드 판정 → {(패키지, 대표 ID): Result}. 사용자 코드는 ast로만 읽고 실행하지 않는다."""
-    out, project = {}, None
+    out, project, loaded = {}, None, {}
     check_seeds = usercode.seed_checker()
     for d, rep, ids, _ in vulnerable:
-        entries = [e for e in usercode.load_entries(records_dir, d.name) if set(e["vuln_ids"]) & set(ids)]
+        if d.name not in loaded:   # 같은 패키지의 취약점이 여럿이어도 항목 파일은 한 번만 푼다
+            loaded[d.name] = usercode.load_entries(records_dir, d.name)
+        entries = [e for e in loaded[d.name] if set(e["vuln_ids"]) & set(ids)]
         if not entries:
             out[(d.name, rep["id"])] = usercode.Result(d.name, sorted(ids), usercode.UNSURE,
                                                        floors=["DB 항목 없음 — 이 취약점의 취약 함수 정보가 아직 없음"])
